@@ -42,8 +42,7 @@ var (
 	// sensitiveNamePair is the first line of a name and value pair, such as a Kubernetes variable.
 	sensitiveNamePair = regexp.MustCompile(`(?i)^[+\- ]?\s*(?:-\s+)?["']?(?:name|key)["']?\s*[:=]\s*["']?` + sensitiveName + `["']?,?\s*$`)
 	// valueOnNextLine matches a value that only opens a string, block, list or call.
-	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|[|>][-+\d]*|\\)?\s*$`)
-	multilineQuote  = regexp.MustCompile(`(?:"""|'''|\x60)$`)
+	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|(?:[!&]\S+\s+)*[|>][-+\d]*(?:\s+#.*)?|\\)?\s*$`)
 	diffStructure   = regexp.MustCompile(`^(?:@@|diff )`)
 	sensitiveFlag   = regexp.MustCompile(`(?i)(--?[\w-]*(?:key|secret|token|passphrase|password|passwd|pwd)[\w-]*)\s+[^\s-]`)
 
@@ -104,58 +103,80 @@ func redactLines(lines []string) string {
 	for i, line := range lines {
 		content := strings.TrimLeft(line, "+- \t")
 		indent := len(line) - len(content)
-		if inValue && content != "" {
-			inValue = !diffStructure.MatchString(line)
-			if quote != "" {
-				inValue = inValue && !strings.Contains(content, quote)
-			} else {
-				inValue = inValue && (first || indent > keyIndent && !single)
-			}
-			first = false
-			if inValue || quote != "" && !diffStructure.MatchString(line) {
-				if !valueEmpty.MatchString(content) {
-					lines[i] = line[:indent] + redactedSecret
-				}
-				continue
-			}
+		redacted, next := redactLine(line)
+		isPair := sensitiveNamePair.MatchString(line)
+		if inValue && diffStructure.MatchString(line) {
+			inValue = false
 		}
 
-		redacted, continues := redactLine(line)
-		lines[i] = redacted
-		if single = sensitiveNamePair.MatchString(line); continues || single {
-			inValue, first, keyIndent = true, true, indent
-			quote = multilineQuote.FindString(strings.TrimSpace(line))
-			if single {
-				quote = ""
+		// A changed line and its replacement may both open a value, so this comes first
+		if next.follows || isPair {
+			lines[i] = redacted
+			if inValue && !single { // stay in the enclosing block
+				isPair, indent = false, min(indent, keyIndent)
 			}
+			inValue, first, single, keyIndent, quote = true, true, isPair, indent, next.quote
+			continue
 		}
+		if !inValue || content == "" {
+			lines[i] = redacted
+			continue
+		}
+
+		closes := quote != "" && strings.Contains(content, quote)
+		if quote == "" && !first && (single || indent <= keyIndent) {
+			lines[i], inValue = redacted, false
+			continue
+		}
+		if !valueEmpty.MatchString(content) {
+			lines[i] = line[:indent] + redactedSecret
+		}
+		inValue, first = !closes, false
 	}
 	return strings.Join(lines, "\n")
 }
 
+// continuation describes how the value of a sensitive key goes on in the next line.
+type continuation struct {
+	follows bool
+	quote   string // closing quote, if the value is a multi-line string
+}
+
+// continuationOf inspects the part of a line that follows a sensitive key.
+func continuationOf(value string) continuation {
+	for _, quote := range []string{`"""`, "'''", "`"} {
+		if strings.Count(value, quote)%2 == 1 {
+			return continuation{follows: true, quote: quote}
+		}
+	}
+	return continuation{follows: valueOnNextLine.MatchString(value)}
+}
+
 // redactLine redacts everything that follows a sensitive key, unless it is known to be
 // harmless. Hiding too much of a line is preferred to guessing where a value ends.
-// continues reports whether the value goes on in the next line.
-func redactLine(line string) (redacted string, continues bool) {
+func redactLine(line string) (string, continuation) {
 	if m := sensitiveFlag.FindStringSubmatchIndex(line); m != nil {
 		before, _ := redactLine(line[:m[3]])
-		return before + " " + redactedSecret, strings.HasSuffix(line, "\\")
+		return before + " " + redactedSecret, continuation{follows: strings.HasSuffix(line, "\\")}
 	}
 	m := sensitiveKey.FindStringSubmatchIndex(line)
 	if m == nil {
-		return line, false
+		return line, continuation{}
 	}
 	key, separator, value := line[m[2]:m[3]], line[m[3]:m[1]], line[m[1]:]
 	if strings.HasSuffix(separator, ">") && strings.Contains(separator, "=") && !strings.HasSuffix(separator, "=>") {
-		return line[:m[3]] + " " + redactedSecret, false // attributes may hold the secret
+		return line[:m[3]] + " " + redactedSecret, continuation{follows: strings.TrimSpace(value) == ""} // attributes may hold the secret
 	}
-	continues = valueOnNextLine.MatchString(value)
+	next := continuationOf(value)
 	harmless := harmlessPrefix(key, separator, value)
 	if harmless < 0 {
-		return line[:m[1]] + redactedSecret, continues
+		return line[:m[1]] + redactedSecret, next
 	}
-	rest, restContinues := redactLine(value[harmless:])
-	return line[:m[1]+harmless] + rest, continues || restContinues
+	rest, restNext := redactLine(value[harmless:])
+	if restNext.follows {
+		next = restNext
+	}
+	return line[:m[1]+harmless] + rest, next
 }
 
 // harmlessPrefix returns how much of text, the value of key, is known to be harmless, or -1.

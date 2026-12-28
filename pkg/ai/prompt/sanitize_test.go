@@ -34,6 +34,15 @@ func TestRedactSecrets_RemovesSecret(t *testing.T) {
 		{"triple quoted string", "+password = \"\"\"\n+hunter2\n+\"\"\"", "hunter2"},
 		{"long triple quoted string", "+password = \"\"\"\n+abc\n+hunter2\n+\"\"\"", "hunter2"},
 		{"raw string", "+password := `\n+abc\n+hunter2\n+`", "hunter2"},
+		{"renamed variable with unchanged value", "-  - name: DB_PASS_TOKEN\n+  - name: DB_PASSWORD\n     value: hunter2", "hunter2"},
+		{"changed block indicator", "-password: |\n+password: |-\n   abc\n   hunter2", "hunter2"},
+		{"changed raw string opening", "-password := `\n+dbPassword := `\n abc\n hunter2\n `", "hunter2"},
+		{"raw string with text on first line", "+password := `abc\n+hunter2\n+`", "hunter2"},
+		{"triple quotes with text on first line", "+password = \"\"\"abc\n+hunter2\n+\"\"\"", "hunter2"},
+		{"yaml block with tag and comment", "+password: !secret | # note\n+  hunter2", "hunter2"},
+		{"xml element with attribute on two lines", "+<password type=\"plain\">\n+  hunter2\n+</password>", "hunter2"},
+		{"sibling after nested block", "+secrets:\n+  token: |\n+    abc\n+  other: hunter2\n+user: bob", "hunter2"},
+		{"sibling after nested pair", "+secrets:\n+  - name: token\n+    value: abc\n+  - other: hunter2\n+user: bob", "hunter2"},
 		{"line continuation", "+password = \\\n+  \"hunter2\"", "hunter2"},
 		{"kubernetes env", "+  - name: DB_PASSWORD\n+    value: hunter2", "hunter2"},
 		{"json name and value", "+  \"name\": \"DB_PASSWORD\",\n+  \"value\": \"hunter2\"", "hunter2"},
@@ -184,12 +193,13 @@ func TestRedactSecrets_StopsAtEndOfBlock(t *testing.T) {
 	t.Parallel()
 	const kept = "user: bob"
 	tests := map[string]string{
-		"dedent":     "+password: |\n+  hunter2\n+" + kept,
-		"list item":  "+- password: |\n+    hunter2\n+  " + kept,
-		"string end": "+password = `\n+hunter2\n+`\n+" + kept,
-		"next hunk":  "+password:\n@@ -1 +1 @@\n+  " + kept,
-		"next file":  "+password:\ndiff --git a/x b/x\n+  " + kept,
-		"name pair":  "+- name: DB_PASSWORD\n+  value: hunter2\n+  " + kept,
+		"dedent":             "+password: |\n+  hunter2\n+" + kept,
+		"list item":          "+- password: |\n+    hunter2\n+  " + kept,
+		"string on one line": "+password := `hunter2`\n+" + kept,
+		"string end":         "+password = `\n+hunter2\n+`\n+" + kept,
+		"next hunk":          "+password:\n@@ -1 +1 @@\n+  " + kept,
+		"next file":          "+password:\ndiff --git a/x b/x\n+  " + kept,
+		"name pair":          "+- name: DB_PASSWORD\n+  value: hunter2\n+  " + kept,
 	}
 	for name, text := range tests {
 		t.Run(name, func(t *testing.T) {
