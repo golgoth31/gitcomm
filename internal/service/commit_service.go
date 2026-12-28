@@ -15,18 +15,21 @@ import (
 	"github.com/golgoth31/gitcomm/internal/repository"
 	"github.com/golgoth31/gitcomm/internal/ui"
 	"github.com/golgoth31/gitcomm/internal/utils"
+	"github.com/golgoth31/gitcomm/pkg/ai/prompt"
 	"github.com/golgoth31/gitcomm/pkg/tokenization"
 )
 
 // CommitService orchestrates the commit message creation workflow
 type CommitService struct {
-	gitRepo     repository.GitRepository
-	formatter   *FormattingService
-	validator   *ValidationService
-	reader      *bufio.Reader
-	options     *model.CommitOptions
-	config      *config.Config
-	restoreDone chan struct{} // Channel to signal restoration completion (optional)
+	gitRepo            repository.GitRepository
+	formatter          *FormattingService
+	validator          *ValidationService
+	reader             *bufio.Reader
+	options            *model.CommitOptions
+	config             *config.Config
+	restoreDone        chan struct{} // Channel to signal restoration completion (optional)
+	cachedProvider     ai.AIProvider
+	cachedProviderName string
 }
 
 // NewCommitService creates a new commit service
@@ -45,6 +48,42 @@ func NewCommitService(gitRepo repository.GitRepository, options *model.CommitOpt
 // SetRestoreDoneChannel sets the channel to signal restoration completion
 func (s *CommitService) SetRestoreDoneChannel(ch chan struct{}) {
 	s.restoreDone = ch
+}
+
+func (s *CommitService) resolveProviderName() string {
+	if s.options != nil && s.options.AIProvider != "" {
+		return s.options.AIProvider
+	}
+	if s.config != nil && s.config.AI.DefaultProvider != "" {
+		return s.config.AI.DefaultProvider
+	}
+	return "openai"
+}
+
+func (s *CommitService) providerFor(providerName string, providerConfig *model.AIProviderConfig) (ai.AIProvider, error) {
+	if s.cachedProvider != nil && s.cachedProviderName == providerName {
+		return s.cachedProvider, nil
+	}
+
+	var aiProvider ai.AIProvider
+	switch providerName {
+	case "openai":
+		aiProvider = ai.NewOpenAIProvider(providerConfig)
+	case "anthropic":
+		aiProvider = ai.NewAnthropicProvider(providerConfig)
+	case "mistral":
+		aiProvider = ai.NewMistralProvider(providerConfig)
+	case "openrouter":
+		aiProvider = ai.NewOpenRouterProvider(providerConfig)
+	case "local":
+		aiProvider = ai.NewLocalProvider(providerConfig)
+	default:
+		return nil, fmt.Errorf("%w: unknown provider %s", utils.ErrAIProviderUnavailable, providerName)
+	}
+
+	s.cachedProvider = aiProvider
+	s.cachedProviderName = providerName
+	return aiProvider, nil
 }
 
 // CreateCommit orchestrates the complete commit creation workflow
@@ -95,10 +134,11 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 				utils.Logger.Debug().Msg("Staging state restored")
 			}
 
-			// Signal restoration completion if channel is set
-			if s.restoreDone != nil {
-				close(s.restoreDone)
-			}
+		}
+
+		// Always signal restoration completion so Ctrl+C waiters are not blocked
+		if s.restoreDone != nil {
+			close(s.restoreDone)
 		}
 	}()
 
@@ -166,8 +206,9 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	// Determine if AI should be used
 	useAI := false
 	if s.options == nil || !s.options.SkipAI {
-		// Calculate token count
-		tokenCalc := tokenization.NewTokenCalculator("openai") // Default provider for calculation
+		// Calculate token count using the selected provider's estimator
+		providerName := s.resolveProviderName()
+		tokenCalc := tokenization.NewTokenCalculator(providerName)
 		tokenCount, err := tokenCalc.CalculateForRepositoryState(state)
 		if err != nil {
 			utils.Logger.Debug().Err(err).Msg("Failed to calculate tokens")
@@ -182,6 +223,9 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 
 	var message *model.CommitMessage
 	if useAI {
+		if prompt.RepositoryStateContainsSecrets(state) {
+			fmt.Println("Warning: possible secrets detected in diffs; they will be redacted before sending to the AI provider.")
+		}
 		// Try AI generation
 		message, err = s.generateWithAI(ctx, state)
 		if err != nil {
@@ -400,38 +444,27 @@ func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *
 		fmt.Println("Maximum retry limit reached. Falling back to manual input...")
 		return s.promptCommitMessage(nil)
 	}
-	// Get provider configuration
-	providerName := "openai"
-	if s.options != nil && s.options.AIProvider != "" {
-		providerName = s.options.AIProvider
-	} else if s.config != nil && s.config.AI.DefaultProvider != "" {
-		providerName = s.config.AI.DefaultProvider
-	}
+	providerName := s.resolveProviderName()
 
 	providerConfig, err := s.config.GetProviderConfig(providerName)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
 	}
 
-	// Create AI provider
-	var aiProvider ai.AIProvider
-	switch providerName {
-	case "openai":
-		aiProvider = ai.NewOpenAIProvider(providerConfig)
-	case "anthropic":
-		aiProvider = ai.NewAnthropicProvider(providerConfig)
-	case "mistral":
-		aiProvider = ai.NewMistralProvider(providerConfig)
-	case "openrouter":
-		aiProvider = ai.NewOpenRouterProvider(providerConfig)
-	case "local":
-		aiProvider = ai.NewLocalProvider(providerConfig)
-	default:
-		return nil, fmt.Errorf("%w: unknown provider %s", utils.ErrAIProviderUnavailable, providerName)
+	aiProvider, err := s.providerFor(providerName, providerConfig)
+	if err != nil {
+		return nil, err
 	}
 
+	timeout := providerConfig.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	aiCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	// Generate commit message
-	aiMessage, err := aiProvider.GenerateCommitMessage(ctx, repoState)
+	aiMessage, err := aiProvider.GenerateCommitMessage(aiCtx, repoState)
 	if err != nil {
 		// Preserve the error chain so callers can detect context cancellation
 		// or provider-unavailable via errors.Is
@@ -445,11 +478,8 @@ func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *
 	message, err := s.parseAIMessage(aiMessage)
 	if err != nil {
 		utils.Logger.Debug().Err(err).Msg("Failed to parse AI message")
-		// Try to use as-is
-		message = &model.CommitMessage{
-			Type:    "feat",
-			Subject: strings.TrimSpace(aiMessage),
-		}
+		fmt.Println("Failed to parse AI-generated message. Falling back to manual input...")
+		return s.promptCommitMessage(nil)
 	}
 
 	// Validate AI-generated message
@@ -559,6 +589,15 @@ func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *
 
 // handleCommitFailure handles commit failure after AcceptAndCommit by prompting user for retry/edit/cancel
 func (s *CommitService) handleCommitFailure(ctx context.Context, message *model.CommitMessage, commitErr error) (*model.CommitMessage, error) {
+	return s.handleCommitFailureWithRetry(ctx, message, commitErr, 0)
+}
+
+func (s *CommitService) handleCommitFailureWithRetry(ctx context.Context, message *model.CommitMessage, commitErr error, retryCount int) (*model.CommitMessage, error) {
+	const maxCommitRetries = 3
+	if retryCount >= maxCommitRetries {
+		return nil, fmt.Errorf("commit failed after %d retries: %w", maxCommitRetries, commitErr)
+	}
+
 	// Display error message
 	fmt.Printf("\nError creating commit: %s\n", repository.FormatErrorForDisplay(commitErr))
 
@@ -572,9 +611,7 @@ func (s *CommitService) handleCommitFailure(ctx context.Context, message *model.
 	case ui.RetryCommit:
 		// Retry commit with same message
 		if err := s.gitRepo.CreateCommit(ctx, message); err != nil {
-			// Recursive retry (with limit to prevent infinite loop)
-			// For now, just retry once more
-			return s.handleCommitFailure(ctx, message, err)
+			return s.handleCommitFailureWithRetry(ctx, message, err, retryCount+1)
 		}
 		utils.Logger.Debug().Msg("Commit created successfully after retry")
 		fmt.Println("✓ Commit created successfully")

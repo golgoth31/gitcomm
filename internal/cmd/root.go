@@ -58,39 +58,33 @@ For more information, visit: https://github.com/golgoth31/gitcomm`,
 }
 
 func runCommand(cmd *cobra.Command, args []string) {
-	// Initialize logger
 	utils.InitLogger(debug)
 
-	// Create context with cancellation for signal handling
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Set up signal handling for graceful interruption
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 
-	// Load configuration
 	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
-		utils.Logger.Debug().Err(err).Msg("Failed to load configuration, continuing with defaults")
-		cfg = &config.Config{}
+		fmt.Fprintf(os.Stderr, "Error: failed to load configuration: %v\n", err)
+		os.Exit(1)
 	}
 
-	// Initialize git repository early (needed for restoration)
 	gitRepo, err := repository.NewGitRepository("", noSign, noRTK)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to initialize git repository: %s\n", repository.FormatErrorForDisplay(err))
 		os.Exit(1)
 	}
 
-	// Display backend info
 	if gitRepo.UsesRTK() {
 		fmt.Fprintln(os.Stderr, "Using rtk as git proxy")
 	} else {
 		fmt.Fprintln(os.Stderr, "Using git directly")
 	}
 
-	// Create commit options
 	options := &model.CommitOptions{
 		AutoStage:  addAll,
 		NoSignoff:  noSignoff,
@@ -98,7 +92,6 @@ func runCommand(cmd *cobra.Command, args []string) {
 		SkipAI:     skipAI,
 	}
 
-	// Log CLI options
 	utils.Logger.Debug().
 		Bool("auto_stage", options.AutoStage).
 		Bool("no_signoff", options.NoSignoff).
@@ -109,55 +102,33 @@ func runCommand(cmd *cobra.Command, args []string) {
 		Bool("skip_ai", options.SkipAI).
 		Msg("CLI options")
 
-	// Channel to signal restoration completion
 	restoreDone := make(chan struct{})
-
-	// Create commit service
 	commitService := service.NewCommitService(gitRepo, options, cfg)
-
-	// Set restoration completion channel
 	commitService.SetRestoreDoneChannel(restoreDone)
 
-	// Handle signals in a goroutine
-	signalReceived := false
 	go func() {
 		sig := <-sigChan
-		if signalReceived {
-			// Ignore subsequent signals (multiple Ctrl+C handling)
-			utils.Logger.Debug().Msg("Ignoring subsequent interrupt signal")
-			return
-		}
-		signalReceived = true
 		utils.Logger.Debug().Str("signal", sig.String()).Msg("Received interrupt signal")
-		cancel() // Cancel context to stop ongoing operations
-		os.Exit(0)
+		cancel()
 	}()
 
-	// Execute commit workflow
 	var commitErr error
 	if err := commitService.CreateCommit(ctx); err != nil {
 		commitErr = err
 	}
 
-	// Check if error is due to context cancellation (Ctrl+C)
 	if ctx.Err() == context.Canceled {
-		// Signal was received - wait for restoration to complete or timeout
 		utils.Logger.Debug().Msg("Workflow cancelled by signal - waiting for restoration")
 
-		// Wait for restoration with overall 5-second timeout
 		select {
-
 		case <-restoreDone:
-			// Restoration completed
 			utils.Logger.Debug().Msg("Restoration completed")
 		case <-time.After(5 * time.Second):
-			// Overall timeout exceeded
 			utils.Logger.Debug().Msg("Overall timeout exceeded - exiting")
 			fmt.Printf("Warning: Restoration did not complete in time.\n")
 		}
 
-		close(restoreDone)
-		os.Exit(130) // Exit code for SIGINT
+		os.Exit(130)
 	}
 
 	if commitErr != nil {
