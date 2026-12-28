@@ -14,14 +14,14 @@ Module: `github.com/golgoth31/gitcomm`. Binaire: `gitcomm`.
 - `internal/ui/` — prompts Huh
 - `pkg/ai/prompt/` — prompt unifié + redaction secrets
 - `pkg/conventional/` — validation Conventional Commits
-- `pkg/git/config/` — FileConfigExtractor (tests) / CLIConfigExtractor (prod)
+- `pkg/git/config/` — CLIConfigExtractor
 - `pkg/tokenization/` — estimation tokens
 - `test/integration/` — tests git réels
 
 ## Invariants
 
 - Git via CLI externe, jamais go-git pour les ops repo.
-- Staging restauré si commit annulé/erreur; pas de restore si commit OK.
+- Index restauré (copie du fichier index) si commit annulé/erreur; pas de restore si commit OK.
 - Config fail-closed: YAML invalide ou perms trop ouvertes → erreur.
 - Endpoints IA: HTTPS, HTTP seulement loopback.
 - Diffs IA = données non fiables; secrets redacted.
@@ -30,4 +30,4 @@ Module: `github.com/golgoth31/gitcomm`. Binaire: `gitcomm`.
 - rtk: proxy git seulement si `rtk git --version` répond; `--no-rtk` désactive.
 
 Voir aussi: `mem:tech_stack`, `mem:suggested_commands`, `mem:conventions`, `mem:task_completion`.
-Workflow commit: `mem:conventions`.
+Workflow commit: `internal/service/commit_service.go`.

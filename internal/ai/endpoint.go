@@ -19,7 +19,7 @@ func validateProviderEndpoint(endpoint string) error {
 	if err != nil {
 		return fmt.Errorf("%w: invalid endpoint: %v", utils.ErrAIProviderUnavailable, err)
 	}
-	if parsed.Scheme == "" || parsed.Host == "" {
+	if parsed.Scheme == "" || parsed.Hostname() == "" {
 		return fmt.Errorf("%w: endpoint must include scheme and host", utils.ErrAIProviderUnavailable)
 	}
 
@@ -34,6 +34,15 @@ func validateProviderEndpoint(endpoint string) error {
 	default:
 		return fmt.Errorf("%w: endpoint scheme must be https or http", utils.ErrAIProviderUnavailable)
 	}
+}
+
+// endpointOrDefault returns the configured endpoint. Providers always pass the result to
+// their SDK, because an SDK without a base URL reads one from the environment.
+func endpointOrDefault(endpoint, defaultURL string) string {
+	if endpoint == "" {
+		return defaultURL
+	}
+	return endpoint
 }
 
 func isLoopbackHost(host string) bool {

@@ -1,11 +1,15 @@
 package ui
 
 import (
-	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"charm.land/huh/v2"
+	"github.com/golgoth31/gitcomm/internal/utils"
+	"github.com/golgoth31/gitcomm/pkg/conventional"
 )
 
 // AIMessageAcceptance represents the user's choice when presented with an AI-generated commit message
@@ -44,8 +48,29 @@ type PrefilledCommitMessage struct {
 	Footer  string // Pre-filled footer from AI message (may be empty)
 }
 
+// Prompter asks the user questions on the terminal.
+// Every prompt returns utils.ErrUserCancelled when it is aborted or ctx is cancelled.
+type Prompter struct{}
+
+// runForm runs form until it is submitted. A form that ends in any other way, for
+// example because the terminal library caught SIGTERM, counts as cancelled.
+func runForm(ctx context.Context, form *huh.Form) error {
+	err := form.RunWithContext(ctx)
+	if ctx.Err() != nil || errors.Is(err, huh.ErrUserAborted) {
+		return utils.ErrUserCancelled
+	}
+	if err != nil {
+		return err
+	}
+	// Accessible mode (TERM=dumb) never updates the state
+	if form.State == huh.StateNormal && os.Getenv("TERM") != "dumb" {
+		return utils.ErrUserCancelled
+	}
+	return nil
+}
+
 // PromptScopeWithDefault prompts the user for commit scope with a default value
-func PromptScopeWithDefault(reader *bufio.Reader, defaultValue string) (string, error) {
+func (Prompter) PromptScopeWithDefault(ctx context.Context, defaultValue string) (string, error) {
 	scope := defaultValue
 
 	form := huh.NewForm(
@@ -56,7 +81,7 @@ func PromptScopeWithDefault(reader *bufio.Reader, defaultValue string) (string, 
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return "", fmt.Errorf("scope input cancelled: %w", err)
 	}
 
@@ -72,7 +97,7 @@ func PromptScopeWithDefault(reader *bufio.Reader, defaultValue string) (string, 
 }
 
 // PromptSubjectWithDefault prompts the user for commit subject with a default value
-func PromptSubjectWithDefault(reader *bufio.Reader, defaultValue string) (string, error) {
+func (Prompter) PromptSubjectWithDefault(ctx context.Context, defaultValue string) (string, error) {
 	subject := defaultValue
 
 	validator := func(value string) error {
@@ -92,7 +117,7 @@ func PromptSubjectWithDefault(reader *bufio.Reader, defaultValue string) (string
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return "", fmt.Errorf("subject input cancelled: %w", err)
 	}
 
@@ -109,27 +134,33 @@ func PromptSubjectWithDefault(reader *bufio.Reader, defaultValue string) (string
 }
 
 // PromptBodyWithDefault prompts the user for commit body with a default value pre-populated
-func PromptBodyWithDefault(reader *bufio.Reader, defaultValue string) (string, error) {
+func (p Prompter) PromptBodyWithDefault(ctx context.Context, defaultValue string) (string, error) {
 	body := defaultValue
+	maxBodyLength := conventional.NewValidator().GetBodyMaxLength()
 
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewText().
-				Title("Body").
-				Value(&body),
-		),
-	)
+	for {
+		form := huh.NewForm(
+			huh.NewGroup(
+				huh.NewText().
+					Title("Body").
+					Value(&body),
+			),
+		)
+		if err := runForm(ctx, form); err != nil {
+			return "", fmt.Errorf("body input cancelled: %w", err)
+		}
+		if len(body) <= maxBodyLength {
+			break
+		}
 
-	if err := form.Run(); err != nil {
-		return "", fmt.Errorf("body input cancelled: %w", err)
-	}
-
-	// Warn if body is too long (optional validation)
-	if len(body) > 320 {
-		fmt.Printf("Warning: Body is %d characters (recommended: ≤320). Continue? (y/n): ", len(body))
-		confirm, _ := reader.ReadString('\n')
-		if strings.TrimSpace(strings.ToLower(confirm)) != "y" {
-			return "", fmt.Errorf("body too long, user cancelled")
+		// Declining returns to the editor with the text intact
+		question := fmt.Sprintf("Body is %d characters (recommended: ≤%d). Use it anyway?", len(body), maxBodyLength)
+		confirmed, err := p.PromptConfirm(ctx, question, false)
+		if err != nil {
+			return "", err
+		}
+		if confirmed {
+			break
 		}
 	}
 
@@ -140,7 +171,7 @@ func PromptBodyWithDefault(reader *bufio.Reader, defaultValue string) (string, e
 }
 
 // PromptFooterWithDefault prompts the user for commit footer with a default value pre-populated
-func PromptFooterWithDefault(reader *bufio.Reader, defaultValue string) (string, error) {
+func (Prompter) PromptFooterWithDefault(ctx context.Context, defaultValue string) (string, error) {
 	footer := defaultValue
 
 	form := huh.NewForm(
@@ -151,7 +182,7 @@ func PromptFooterWithDefault(reader *bufio.Reader, defaultValue string) (string,
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return "", fmt.Errorf("footer input cancelled: %w", err)
 	}
 
@@ -162,7 +193,7 @@ func PromptFooterWithDefault(reader *bufio.Reader, defaultValue string) (string,
 }
 
 // PromptEmptyCommit prompts the user to confirm creating an empty commit
-func PromptEmptyCommit(reader *bufio.Reader) (bool, error) {
+func (Prompter) PromptEmptyCommit(ctx context.Context) (bool, error) {
 	var confirm bool
 
 	form := huh.NewForm(
@@ -173,7 +204,7 @@ func PromptEmptyCommit(reader *bufio.Reader) (bool, error) {
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, fmt.Errorf("empty commit prompt cancelled: %w", err)
 	}
 
@@ -184,7 +215,7 @@ func PromptEmptyCommit(reader *bufio.Reader) (bool, error) {
 }
 
 // PromptConfirm prompts the user to confirm an action
-func PromptConfirm(reader *bufio.Reader, message string, defaultValue bool) (bool, error) {
+func (Prompter) PromptConfirm(ctx context.Context, message string, defaultValue bool) (bool, error) {
 	form := huh.NewForm(
 		huh.NewGroup(
 			huh.NewConfirm().
@@ -193,7 +224,7 @@ func PromptConfirm(reader *bufio.Reader, message string, defaultValue bool) (boo
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, fmt.Errorf("confirm prompt cancelled: %w", err)
 	}
 
@@ -204,7 +235,7 @@ func PromptConfirm(reader *bufio.Reader, message string, defaultValue bool) (boo
 }
 
 // PromptCommitTypeWithPreselection prompts the user for commit type with a pre-selected type
-func PromptCommitTypeWithPreselection(reader *bufio.Reader, preselectedType string) (string, error) {
+func (Prompter) PromptCommitTypeWithPreselection(ctx context.Context, preselectedType string) (string, error) {
 	commitType := preselectedType
 
 	options := []huh.Option[string]{
@@ -235,7 +266,7 @@ func PromptCommitTypeWithPreselection(reader *bufio.Reader, preselectedType stri
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return "", fmt.Errorf("commit type selection cancelled: %w", err)
 	}
 
@@ -246,7 +277,7 @@ func PromptCommitTypeWithPreselection(reader *bufio.Reader, preselectedType stri
 }
 
 // PromptAIUsage prompts the user to choose whether to use AI
-func PromptAIUsage(reader *bufio.Reader, tokenCount int) (bool, error) {
+func (Prompter) PromptAIUsage(ctx context.Context, tokenCount int) (bool, error) {
 	var useAI bool = true // Default to "yes" (true) for AI usage
 
 	estimatedTokens := fmt.Sprintf("Estimated tokens: %d", tokenCount)
@@ -261,7 +292,7 @@ func PromptAIUsage(reader *bufio.Reader, tokenCount int) (bool, error) {
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, fmt.Errorf("AI usage prompt cancelled: %w", err)
 	}
 
@@ -288,7 +319,7 @@ func PromptAIUsage(reader *bufio.Reader, tokenCount int) (bool, error) {
 // }
 
 // PromptAIMessageAcceptanceOptions prompts the user to choose from three options when presented with an AI-generated commit message
-func PromptAIMessageAcceptanceOptions(reader *bufio.Reader, message string) (AIMessageAcceptance, error) {
+func (Prompter) PromptAIMessageAcceptanceOptions(ctx context.Context, message string) (AIMessageAcceptance, error) {
 	fmt.Println("\n--- AI Generated Message ---")
 	fmt.Println(message)
 	fmt.Println("---")
@@ -308,7 +339,7 @@ func PromptAIMessageAcceptanceOptions(reader *bufio.Reader, message string) (AIM
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return 0, fmt.Errorf("AI message acceptance prompt cancelled: %w", err)
 	}
 
@@ -340,7 +371,7 @@ func PromptAIMessageAcceptanceOptions(reader *bufio.Reader, message string) (AIM
 }
 
 // PromptAIMessageEdit prompts the user to edit or use AI message with warning
-func PromptAIMessageEdit(reader *bufio.Reader, errors []string) (bool, error) {
+func (Prompter) PromptAIMessageEdit(ctx context.Context, errors []string) (bool, error) {
 	var edit bool = true // Default to "yes" (edit) when there are validation errors
 
 	var messageBuilder strings.Builder
@@ -358,7 +389,7 @@ func PromptAIMessageEdit(reader *bufio.Reader, errors []string) (bool, error) {
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, fmt.Errorf("AI message edit prompt cancelled: %w", err)
 	}
 
@@ -382,7 +413,7 @@ const (
 )
 
 // PromptCommitFailureChoice prompts the user to choose an action when commit fails
-func PromptCommitFailureChoice(reader *bufio.Reader) (CommitFailureChoice, error) {
+func (Prompter) PromptCommitFailureChoice(ctx context.Context) (CommitFailureChoice, error) {
 	var choice string
 
 	form := huh.NewForm(
@@ -398,7 +429,7 @@ func PromptCommitFailureChoice(reader *bufio.Reader) (CommitFailureChoice, error
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return 0, fmt.Errorf("commit failure choice prompt cancelled: %w", err)
 	}
 
@@ -430,7 +461,7 @@ func PromptCommitFailureChoice(reader *bufio.Reader) (CommitFailureChoice, error
 }
 
 // PromptRejectChoice prompts the user to choose between generating a new AI message or proceeding with manual input
-func PromptRejectChoice(reader *bufio.Reader) (bool, error) {
+func (Prompter) PromptRejectChoice(ctx context.Context) (bool, error) {
 	var generateNew bool = true // Default to "yes" (generate new AI message)
 
 	form := huh.NewForm(
@@ -441,7 +472,7 @@ func PromptRejectChoice(reader *bufio.Reader) (bool, error) {
 		),
 	)
 
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, fmt.Errorf("reject choice prompt cancelled: %w", err)
 	}
 

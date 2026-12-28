@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**gitcomm** is a Go CLI tool that automates git commit message creation following the Conventional Commits specification. It supports interactive manual input and AI-assisted generation via OpenAI, Anthropic, Mistral, and local model providers.
+**gitcomm** is a Go CLI tool that automates git commit message creation following the Conventional Commits specification. It supports interactive manual input and AI-assisted generation via OpenAI, Anthropic, Mistral, OpenRouter, and local model providers.
 
 ## Build & Development Commands
 
@@ -23,7 +23,7 @@ Run a single test:
 go test -v -run TestFunctionName ./internal/service/
 ```
 
-Requires: Go 1.25.0+, git CLI, golangci-lint.
+Requires: Go 1.27.0+, git 2.34+, golangci-lint v2.
 
 ## Architecture
 
@@ -56,13 +56,14 @@ pkg/tokenization/              → Token estimation (TikToken, Anthropic, fallba
 1. Capture staging state → auto-stage files → get repo state (diffs)
 2. If AI enabled: generate message → validate → prompt accept/edit/reject (max 3 retries)
 3. If manual: interactive prompts for type/scope/subject/body/footer
-4. Validate against Conventional Commits → commit → restore staging on cancel (3s timeout)
+4. Validate against Conventional Commits → commit → restore the index on cancel or error (3s timeout when interrupted; exit code 130)
 
 ### Configuration
 
 Location: `~/.gitcomm/config.yaml` (see `configs/config.yaml.example`)
 - Supports `${ENV_VAR}` placeholder substitution with validation
-- Created with 0600 permissions on first run
+- Created with 0600 permissions on first run; refused if group or others can access it
+- Custom endpoints must use HTTPS, except loopback
 
 ## Coding Conventions (from project constitution)
 
@@ -78,4 +79,4 @@ Location: `~/.gitcomm/config.yaml` (see `configs/config.yaml.example`)
 
 ## Linting
 
-golangci-lint with: errcheck, gosimple, govet, ineffassign, staticcheck, unused, gofmt, goimports, misspell, revive (exported + var-naming rules).
+golangci-lint v2 with linters errcheck, govet, ineffassign, staticcheck, unused, misspell, revive (exported + var-naming rules) and formatters gofmt, goimports. If it fails with an export data version error, run it with the Go version it was built with, e.g. `GOTOOLCHAIN=go1.27.0 make lint`.

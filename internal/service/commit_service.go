@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -19,15 +18,34 @@ import (
 	"github.com/golgoth31/gitcomm/pkg/tokenization"
 )
 
+// restoreTimeout bounds restoration after an interruption, so that gitcomm always exits
+const restoreTimeout = 3 * time.Second
+
+// prompter asks the user questions; every method returns utils.ErrUserCancelled when aborted
+type prompter interface {
+	PromptEmptyCommit(ctx context.Context) (bool, error)
+	PromptAIUsage(ctx context.Context, tokenCount int) (bool, error)
+	PromptAIMessageEdit(ctx context.Context, errors []string) (bool, error)
+	PromptAIMessageAcceptanceOptions(ctx context.Context, message string) (ui.AIMessageAcceptance, error)
+	PromptRejectChoice(ctx context.Context) (bool, error)
+	PromptCommitFailureChoice(ctx context.Context) (ui.CommitFailureChoice, error)
+	PromptConfirm(ctx context.Context, message string, defaultValue bool) (bool, error)
+	PromptCommitTypeWithPreselection(ctx context.Context, preselectedType string) (string, error)
+	PromptScopeWithDefault(ctx context.Context, defaultValue string) (string, error)
+	PromptSubjectWithDefault(ctx context.Context, defaultValue string) (string, error)
+	PromptBodyWithDefault(ctx context.Context, defaultValue string) (string, error)
+	PromptFooterWithDefault(ctx context.Context, defaultValue string) (string, error)
+}
+
 // CommitService orchestrates the commit message creation workflow
 type CommitService struct {
 	gitRepo            repository.GitRepository
 	formatter          *FormattingService
 	validator          *ValidationService
-	reader             *bufio.Reader
+	prompter           prompter
 	options            *model.CommitOptions
 	config             *config.Config
-	restoreDone        chan struct{} // Channel to signal restoration completion (optional)
+	stagedFingerprint  string // Staged content as last left by gitcomm itself
 	cachedProvider     ai.AIProvider
 	cachedProviderName string
 }
@@ -35,19 +53,13 @@ type CommitService struct {
 // NewCommitService creates a new commit service
 func NewCommitService(gitRepo repository.GitRepository, options *model.CommitOptions, cfg *config.Config) *CommitService {
 	return &CommitService{
-		gitRepo:     gitRepo,
-		formatter:   NewFormattingService(),
-		validator:   NewValidationService(),
-		reader:      bufio.NewReader(os.Stdin),
-		options:     options,
-		config:      cfg,
-		restoreDone: nil, // Will be set if needed
+		gitRepo:   gitRepo,
+		formatter: NewFormattingService(),
+		validator: NewValidationService(),
+		prompter:  ui.Prompter{},
+		options:   options,
+		config:    cfg,
 	}
-}
-
-// SetRestoreDoneChannel sets the channel to signal restoration completion
-func (s *CommitService) SetRestoreDoneChannel(ch chan struct{}) {
-	s.restoreDone = ch
 }
 
 func (s *CommitService) resolveProviderName() string {
@@ -86,8 +98,9 @@ func (s *CommitService) providerFor(providerName string, providerConfig *model.A
 	return aiProvider, nil
 }
 
-// CreateCommit orchestrates the complete commit creation workflow
-func (s *CommitService) CreateCommit(ctx context.Context) error {
+// CreateCommit orchestrates the complete commit creation workflow.
+// Unless a commit is created, the staging state is restored before returning.
+func (s *CommitService) CreateCommit(ctx context.Context) (err error) {
 	utils.Logger.Debug().Msg("Starting commit creation workflow")
 
 	// Capture pre-CLI staging state for restoration
@@ -96,49 +109,14 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 		return fmt.Errorf("failed to capture staging state: %w", err)
 	}
 
-	// Set up deferred restoration on cancellation/error
-	// Use pointer so we can modify it and defer will see the updated value
 	restoreOnExit := true
 	defer func() {
-		// Closure captures restoreOnExit by reference, so it sees current value
-		if restoreOnExit && preCLIState != nil {
-			// Check if context was cancelled (signal interrupt)
-			isInterrupted := ctx.Err() == context.Canceled
-			if isInterrupted {
-				utils.Logger.Debug().Msg("Context cancelled - restoring staging state with timeout")
-			}
-
-			// Create appropriate context for restoration
-			var restoreCtx context.Context
-			var restoreCancel context.CancelFunc
-			if isInterrupted {
-				// Use timeout context (3 seconds) when interrupted by Ctrl+C
-				restoreCtx, restoreCancel = context.WithTimeout(context.Background(), 3*time.Second)
-				defer restoreCancel()
-			} else {
-				// Use background context for normal restoration (backward compatibility)
-				restoreCtx = context.Background()
-			}
-
-			// Restore state on any exit (unless commit succeeded)
-			if err := s.restoreStagingState(restoreCtx, preCLIState); err != nil {
-				// Check if error is due to timeout
-				if errors.Is(err, context.DeadlineExceeded) {
-					utils.Logger.Debug().Err(err).Msg("Restoration timed out")
-					fmt.Printf("Warning: Restoration timed out. Repository may be in unexpected state.\n")
-					fmt.Printf("Please check git status and manually restore if needed.\n")
-				} else {
-					utils.Logger.Debug().Err(err).Msg("Failed to restore staging state in defer")
-				}
-			} else {
-				utils.Logger.Debug().Msg("Staging state restored")
-			}
-
+		if !restoreOnExit {
+			return
 		}
-
-		// Always signal restoration completion so Ctrl+C waiters are not blocked
-		if s.restoreDone != nil {
-			close(s.restoreDone)
+		if restoreErr := s.restoreStagingState(ctx, preCLIState); restoreErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: %v\nCheck git status and unstage files manually if needed.\n", restoreErr)
+			err = errors.Join(err, restoreErr)
 		}
 	}()
 
@@ -156,22 +134,10 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	}
 
 	if err != nil {
-		// Staging failed - restore state and exit
-		utils.Logger.Debug().Err(err).Msg("Auto-staging failed")
-		if restoreErr := s.restoreStagingState(ctx, preCLIState); restoreErr != nil {
-			utils.Logger.Debug().Err(restoreErr).Msg("Failed to restore staging state after staging failure")
-		}
 		return fmt.Errorf("failed to stage files: %w", err)
 	}
-
-	if stagingResult.HasFailures() {
-		// Partial failure - abort and restore
-		utils.Logger.Debug().Msg("Partial staging failure - aborting")
-		if restoreErr := s.restoreStagingState(ctx, preCLIState); restoreErr != nil {
-			utils.Logger.Debug().Err(restoreErr).Msg("Failed to restore staging state after partial failure")
-		}
-		failedFiles := stagingResult.GetFailedFilePaths()
-		return fmt.Errorf("%w: failed to stage files: %v", utils.ErrStagingFailed, failedFiles)
+	if s.stagedFingerprint, err = s.gitRepo.StagingFingerprint(ctx); err != nil {
+		return fmt.Errorf("failed to capture staging state: %w", err)
 	}
 
 	utils.Logger.Debug().Int("staged_count", len(stagingResult.StagedFiles)).Msg("Files auto-staged successfully")
@@ -183,16 +149,12 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	// Get repository state after staging
 	state, err := s.gitRepo.GetRepositoryState(ctx)
 	if err != nil {
-		// Error getting state - restore and exit
-		if restoreErr := s.restoreStagingState(ctx, preCLIState); restoreErr != nil {
-			utils.Logger.Debug().Err(restoreErr).Msg("Failed to restore staging state after state retrieval failure")
-		}
 		return fmt.Errorf("failed to get repository state: %w", err)
 	}
 
 	// Handle empty repository state
 	if state.IsEmpty() {
-		confirm, err := ui.PromptEmptyCommit(s.reader)
+		confirm, err := s.prompter.PromptEmptyCommit(ctx)
 		if err != nil {
 			// User cancelled - restore state (defer will handle it)
 			return fmt.Errorf("failed to prompt for empty commit: %w", err)
@@ -214,7 +176,7 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 			utils.Logger.Debug().Err(err).Msg("Failed to calculate tokens")
 		}
 		// Prompt for AI usage
-		useAI, err = ui.PromptAIUsage(s.reader, tokenCount)
+		useAI, err = s.prompter.PromptAIUsage(ctx, tokenCount)
 		if err != nil {
 			// User cancelled - restore state (defer will handle it)
 			return fmt.Errorf("failed to prompt for AI usage: %w", err)
@@ -224,16 +186,18 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	var message *model.CommitMessage
 	if useAI {
 		if prompt.RepositoryStateContainsSecrets(state) {
-			fmt.Println("Warning: possible secrets detected in diffs; they will be redacted before sending to the AI provider.")
+			fmt.Println("Warning: possible secrets detected in diffs; recognized values are redacted before sending to the AI provider (best effort).")
 		}
 		// Try AI generation
-		message, err = s.generateWithAI(ctx, state)
+		var committed bool
+		message, committed, err = s.generateWithAI(ctx, state)
+		if committed {
+			restoreOnExit = false
+			return nil
+		}
 		if err != nil {
-			// Check if commit was already created (AcceptAndCommit path)
-			if errors.Is(err, utils.ErrCommitAlreadyCreated) {
-				// Commit was already created - disable restoration and return success
-				restoreOnExit = false
-				return nil
+			if isCancelled(ctx, err) {
+				return err
 			}
 			utils.Logger.Debug().Err(err).Msg("AI generation failed, falling back to manual input")
 			fmt.Printf("Error: %v\n", err)
@@ -245,7 +209,7 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 
 	if !useAI {
 		// Prompt for commit message components manually
-		message, err = s.promptCommitMessage(nil)
+		message, err = s.promptCommitMessage(ctx, nil)
 		if err != nil {
 			// User cancelled - restore state (defer will handle it)
 			return fmt.Errorf("failed to prompt for commit message: %w", err)
@@ -253,14 +217,17 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	}
 
 	// Validate message
-	valid, errors := s.validator.Validate(message)
+	valid, validationErrors := s.validator.Validate(message)
 	if !valid {
 		fmt.Println("\nValidation errors:")
-		for _, e := range errors {
+		for _, e := range validationErrors {
 			fmt.Printf("  - %s: %s\n", e.Field, e.Message)
 		}
-		confirm, err := ui.PromptConfirm(s.reader, "Continue anyway?", false)
-		if err != nil || !confirm {
+		confirm, err := s.prompter.PromptConfirm(ctx, "Continue anyway?", false)
+		if err != nil {
+			return fmt.Errorf("failed to prompt for confirmation: %w", err)
+		}
+		if !confirm {
 			// User declined - restore state (defer will handle it)
 			return utils.ErrInvalidFormat
 		}
@@ -273,7 +240,7 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 	fmt.Println("---")
 
 	// Confirm before committing
-	confirm, err := ui.PromptConfirm(s.reader, "Create commit with this message?", true)
+	confirm, err := s.prompter.PromptConfirm(ctx, "Create commit with this message?", true)
 	if err != nil {
 		// User cancelled - restore state (defer will handle it)
 		return fmt.Errorf("failed to prompt for confirmation: %w", err)
@@ -283,90 +250,64 @@ func (s *CommitService) CreateCommit(ctx context.Context) error {
 		return fmt.Errorf("commit cancelled by user")
 	}
 
-	// Set signoff based on options
-	if s.options != nil {
-		message.Signoff = !s.options.NoSignoff
-	} else {
-		message.Signoff = true // Default to signoff
-	}
-
 	// Create commit
-	if err := s.gitRepo.CreateCommit(ctx, message); err != nil {
+	if err := s.commit(ctx, message); err != nil {
 		// Commit failed - restore state (defer will handle it)
 		return fmt.Errorf("failed to create commit: %w", err)
 	}
 
 	// Commit succeeded - do NOT restore state
-	// Disable restoration since commit succeeded (defer captures by value, so we need to set before return)
 	restoreOnExit = false
-	utils.Logger.Debug().Msg("Commit created successfully")
-	fmt.Println("✓ Commit created successfully")
 	return nil
+}
+
+// isCancelled reports whether the user, rather than a failure, ended an operation.
+// A provider timeout is a failure.
+func isCancelled(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, utils.ErrUserCancelled)
+}
+
+// commit creates the commit and reports success to the user. After a failure it records
+// the staged content again, because commit hooks may have staged files.
+func (s *CommitService) commit(ctx context.Context, message *model.CommitMessage) error {
+	message.Signoff = s.options == nil || !s.options.NoSignoff
+	commitErr := s.gitRepo.CreateCommit(ctx, message)
+	if commitErr == nil {
+		utils.Logger.Debug().Msg("Commit created successfully")
+		fmt.Println("✓ Commit created successfully")
+		return nil
+	}
+
+	fingerprintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
+	fingerprint, err := s.gitRepo.StagingFingerprint(fingerprintCtx)
+	if err != nil {
+		utils.Logger.Debug().Err(err).Msg("Failed to capture staging state after commit failure")
+		return commitErr
+	}
+	s.stagedFingerprint = fingerprint
+	return commitErr
 }
 
 // restoreStagingState restores the staging state to pre-CLI state
 func (s *CommitService) restoreStagingState(ctx context.Context, preCLIState *model.StagingState) error {
-	if preCLIState == nil {
-		return nil
+	interrupted := ctx.Err() != nil
+	ctx = context.WithoutCancel(ctx)
+	if interrupted {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, restoreTimeout)
+		defer cancel()
 	}
-
-	// Get current staging state
-	currentState, err := s.gitRepo.CaptureStagingState(ctx)
-	if err != nil {
-		utils.Logger.Debug().Err(err).Msg("Failed to capture current state for restoration")
-		// Continue with best-effort restoration
+	if err := s.gitRepo.RestoreStagingState(ctx, preCLIState, s.stagedFingerprint); err != nil {
+		return fmt.Errorf("staging state was not restored: %w", err)
 	}
-
-	// Create restoration plan
-	plan := &model.RestorationPlan{
-		PreCLIState:  preCLIState,
-		CurrentState: currentState,
-	}
-
-	// Calculate files to unstage (files staged by CLI)
-	if currentState != nil {
-		plan.FilesToUnstage = currentState.Diff(preCLIState)
-	} else {
-		// If we can't get current state, unstage all files that were in pre-CLI state
-		// This is a fallback - ideally we track which files were staged by CLI
-		utils.Logger.Debug().Msg("Cannot determine current state - skipping restoration")
-		return nil
-	}
-
-	if plan.IsEmpty() {
-		// No restoration needed
-		return nil
-	}
-
-	// Validate plan
-	if err := plan.Validate(); err != nil {
-		utils.Logger.Debug().Err(err).Msg("Restoration plan validation failed")
-		// Continue with best-effort
-	}
-
-	// Execute restoration
-	utils.Logger.Debug().Int("files_to_unstage", len(plan.FilesToUnstage)).Msg("Restoring staging state")
-	if err := s.gitRepo.UnstageFiles(ctx, plan.GetFilesToUnstage()); err != nil {
-		// Check if error is due to timeout
-		if errors.Is(err, context.DeadlineExceeded) {
-			utils.Logger.Debug().Err(err).Msg("Restoration timed out")
-			fmt.Printf("Warning: Restoration timed out. Repository may be in unexpected state.\n")
-			fmt.Printf("Please check git status and manually restore if needed.\n")
-			return fmt.Errorf("%w: %v", utils.ErrRestorationFailed, err)
-		}
-		utils.Logger.Debug().Err(err).Msg("Failed to restore staging state")
-		fmt.Printf("Warning: failed to restore staging state. Repository may be in unexpected state.\n")
-		fmt.Printf("Please check git status and manually restore if needed.\n")
-		return fmt.Errorf("%w: %v", utils.ErrRestorationFailed, err)
-	}
-
-	utils.Logger.Debug().Msg("Staging state restored successfully")
+	utils.Logger.Debug().Msg("Staging state restored")
 	return nil
 }
 
 // promptCommitMessage prompts the user for all commit message components
 // If prefilled is not nil, the fields will be pre-filled with values from prefilled
-func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage) (*model.CommitMessage, error) {
+func (s *CommitService) promptCommitMessage(ctx context.Context, prefilled *ui.PrefilledCommitMessage) (*model.CommitMessage, error) {
 	message := &model.CommitMessage{}
 
 	// Prompt for type
@@ -374,7 +315,7 @@ func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage
 	if prefilled != nil && prefilled.Type != "" {
 		defaultType = prefilled.Type
 	}
-	commitType, err := ui.PromptCommitTypeWithPreselection(s.reader, defaultType)
+	commitType, err := s.prompter.PromptCommitTypeWithPreselection(ctx, defaultType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prompt for type: %w", err)
 	}
@@ -385,7 +326,7 @@ func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage
 	if prefilled != nil {
 		defaultScope = prefilled.Scope
 	}
-	scope, err := ui.PromptScopeWithDefault(s.reader, defaultScope)
+	scope, err := s.prompter.PromptScopeWithDefault(ctx, defaultScope)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prompt for scope: %w", err)
 	}
@@ -396,7 +337,7 @@ func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage
 	if prefilled != nil && prefilled.Subject != "" {
 		defaultSubject = prefilled.Subject
 	}
-	subject, err := ui.PromptSubjectWithDefault(s.reader, defaultSubject)
+	subject, err := s.prompter.PromptSubjectWithDefault(ctx, defaultSubject)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prompt for subject: %w", err)
 	}
@@ -407,21 +348,18 @@ func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage
 	if prefilled != nil {
 		defaultBody = prefilled.Body
 	}
-	body, err := ui.PromptBodyWithDefault(s.reader, defaultBody)
+	body, err := s.prompter.PromptBodyWithDefault(ctx, defaultBody)
 	if err != nil {
-		// Body is optional, so we can continue if user cancels
-		utils.Logger.Debug().Err(err).Msg("Body input cancelled or failed")
-		message.Body = ""
-	} else {
-		message.Body = body
+		return nil, fmt.Errorf("failed to prompt for body: %w", err)
 	}
+	message.Body = body
 
 	// Prompt for footer
 	defaultFooter := ""
 	if prefilled != nil {
 		defaultFooter = prefilled.Footer
 	}
-	footer, err := ui.PromptFooterWithDefault(s.reader, defaultFooter)
+	footer, err := s.prompter.PromptFooterWithDefault(ctx, defaultFooter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prompt for footer: %w", err)
 	}
@@ -430,30 +368,31 @@ func (s *CommitService) promptCommitMessage(prefilled *ui.PrefilledCommitMessage
 	return message, nil
 }
 
-// generateWithAI generates a commit message using AI
+// generateWithAI generates a commit message using AI.
+// committed is true when the user accepted the message and the commit already exists.
 // This is the public entry point that calls the internal implementation with retry limit
-func (s *CommitService) generateWithAI(ctx context.Context, repoState *model.RepositoryState) (*model.CommitMessage, error) {
+func (s *CommitService) generateWithAI(ctx context.Context, repoState *model.RepositoryState) (message *model.CommitMessage, committed bool, err error) {
 	return s.generateWithAIWithRetry(ctx, repoState, 0)
 }
 
 // generateWithAIWithRetry generates a commit message using AI with retry limit tracking
-func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *model.RepositoryState, retryCount int) (*model.CommitMessage, error) {
+func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *model.RepositoryState, retryCount int) (message *model.CommitMessage, committed bool, err error) {
 	// Prevent infinite recursion
 	const maxRetries = 3
 	if retryCount >= maxRetries {
 		fmt.Println("Maximum retry limit reached. Falling back to manual input...")
-		return s.promptCommitMessage(nil)
+		return s.promptUncommitted(ctx, nil)
 	}
 	providerName := s.resolveProviderName()
 
 	providerConfig, err := s.config.GetProviderConfig(providerName)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
 	}
 
 	aiProvider, err := s.providerFor(providerName, providerConfig)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	timeout := providerConfig.Timeout
@@ -469,17 +408,17 @@ func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *
 		// Preserve the error chain so callers can detect context cancellation
 		// or provider-unavailable via errors.Is
 		if errors.Is(err, utils.ErrAIProviderUnavailable) {
-			return nil, err
+			return nil, false, err
 		}
-		return nil, fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
 	}
 
 	// Parse AI message into CommitMessage structure
-	message, err := s.parseAIMessage(aiMessage)
+	message, err = s.parseAIMessage(aiMessage)
 	if err != nil {
 		utils.Logger.Debug().Err(err).Msg("Failed to parse AI message")
 		fmt.Println("Failed to parse AI-generated message. Falling back to manual input...")
-		return s.promptCommitMessage(nil)
+		return s.promptUncommitted(ctx, nil)
 	}
 
 	// Validate AI-generated message
@@ -492,203 +431,129 @@ func (s *CommitService) generateWithAIWithRetry(ctx context.Context, repoState *
 		}
 
 		// Prompt user to edit or use with warning
-		edit, err := ui.PromptAIMessageEdit(s.reader, errorMessages)
+		edit, err := s.prompter.PromptAIMessageEdit(ctx, errorMessages)
 		if err != nil {
-			return nil, fmt.Errorf("failed to prompt for edit: %w", err)
+			return nil, false, fmt.Errorf("failed to prompt for edit: %w", err)
 		}
 
 		if edit {
 			// User wants to edit - fall back to manual input
-			return s.promptCommitMessage(nil)
+			return s.promptUncommitted(ctx, nil)
 		}
 		// User wants to use as-is with warning
 		fmt.Println("Warning: Using message that does not fully conform to Conventional Commits format")
 	}
 
 	// Show AI message and get user acceptance with three options
-	acceptance, err := ui.PromptAIMessageAcceptanceOptions(s.reader, ui.DisplayCommitMessage(message))
+	acceptance, err := s.prompter.PromptAIMessageAcceptanceOptions(ctx, ui.DisplayCommitMessage(message))
 	if err != nil {
-		return nil, fmt.Errorf("failed to prompt for acceptance: %w", err)
+		return nil, false, fmt.Errorf("failed to prompt for acceptance: %w", err)
 	}
 
 	switch acceptance {
 	case ui.AcceptAndCommit:
-		// User wants to commit immediately - create commit here
-		// Set signoff based on options
-		if s.options != nil {
-			message.Signoff = !s.options.NoSignoff
-		} else {
-			message.Signoff = true // Default to signoff
-		}
-
 		// Create commit immediately
-		if err := s.gitRepo.CreateCommit(ctx, message); err != nil {
+		if err := s.commit(ctx, message); err != nil {
 			// Commit failed - handle failure with retry/edit/cancel options
 			return s.handleCommitFailure(ctx, message, err)
 		}
 
-		// Commit succeeded - return sentinel error to signal commit was already created
-		utils.Logger.Debug().Msg("Commit created successfully via AcceptAndCommit")
-		fmt.Println("✓ Commit created successfully")
-		return message, utils.ErrCommitAlreadyCreated
+		return message, true, nil
 
 	case ui.AcceptAndEdit:
-		// User wants to edit - parse AI message into PrefilledCommitMessage and pre-fill prompts
-		prefilled := s.parseAIMessageToPrefilled(aiMessage)
-		commitMsg, err := s.promptCommitMessage(&prefilled)
+		// User wants to edit - pre-fill prompts with the AI message
+		prefilled := s.commitMessageToPrefilled(message)
+		commitMsg, err := s.promptCommitMessage(ctx, &prefilled)
 		if err != nil {
 			// Handle cancellation (restore staging state)
-			return nil, fmt.Errorf("failed to prompt for commit message: %w", err)
-		}
-
-		// Create commit with edited message
-		// Set signoff based on options
-		if s.options != nil {
-			commitMsg.Signoff = !s.options.NoSignoff
-		} else {
-			commitMsg.Signoff = true // Default to signoff
+			return nil, false, fmt.Errorf("failed to prompt for commit message: %w", err)
 		}
 
 		// Create commit
-		if err := s.gitRepo.CreateCommit(ctx, commitMsg); err != nil {
+		if err := s.commit(ctx, commitMsg); err != nil {
 			return s.handleCommitFailure(ctx, commitMsg, err)
 		}
 
-		// Commit succeeded - return sentinel error to signal commit was already created
-		utils.Logger.Debug().Msg("Commit created successfully via AcceptAndEdit")
-		fmt.Println("✓ Commit created successfully")
-		return commitMsg, utils.ErrCommitAlreadyCreated
+		return commitMsg, true, nil
 
 	case ui.Reject:
 		// User rejected - prompt for choice: new AI or manual input
-		useNewAI, err := ui.PromptRejectChoice(s.reader)
+		useNewAI, err := s.prompter.PromptRejectChoice(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to prompt for reject choice: %w", err)
+			return nil, false, fmt.Errorf("failed to prompt for reject choice: %w", err)
 		}
 
 		if useNewAI {
 			// Generate new AI message (recursive call with incremented retry count)
-			newMessage, err := s.generateWithAIWithRetry(ctx, repoState, retryCount+1)
-			if err != nil {
+			newMessage, committed, err := s.generateWithAIWithRetry(ctx, repoState, retryCount+1)
+			if err != nil && !isCancelled(ctx, err) {
 				// AI generation failed - fall back to manual input with error message
 				fmt.Printf("Error generating new AI message: %v\n", err)
 				fmt.Println("Falling back to manual input...")
-				return s.promptCommitMessage(nil)
+				return s.promptUncommitted(ctx, nil)
 			}
-			return newMessage, nil
+			return newMessage, committed, err
 		} else {
 			// Fall back to manual input with empty fields
-			return s.promptCommitMessage(nil)
+			return s.promptUncommitted(ctx, nil)
 		}
 
 	default:
 		// Should not happen, but handle gracefully
-		return nil, fmt.Errorf("unknown acceptance option: %v", acceptance)
+		return nil, false, fmt.Errorf("unknown acceptance option: %v", acceptance)
 	}
 }
 
-// handleCommitFailure handles commit failure after AcceptAndCommit by prompting user for retry/edit/cancel
-func (s *CommitService) handleCommitFailure(ctx context.Context, message *model.CommitMessage, commitErr error) (*model.CommitMessage, error) {
-	return s.handleCommitFailureWithRetry(ctx, message, commitErr, 0)
+// promptUncommitted prompts for a message that still has to be committed.
+func (s *CommitService) promptUncommitted(ctx context.Context, prefilled *ui.PrefilledCommitMessage) (message *model.CommitMessage, committed bool, err error) {
+	message, err = s.promptCommitMessage(ctx, prefilled)
+	return message, false, err
 }
 
-func (s *CommitService) handleCommitFailureWithRetry(ctx context.Context, message *model.CommitMessage, commitErr error, retryCount int) (*model.CommitMessage, error) {
+// handleCommitFailure handles commit failure after AcceptAndCommit by prompting user for retry/edit/cancel
+func (s *CommitService) handleCommitFailure(ctx context.Context, failed *model.CommitMessage, commitErr error) (message *model.CommitMessage, committed bool, err error) {
+	return s.handleCommitFailureWithRetry(ctx, failed, commitErr, 0)
+}
+
+func (s *CommitService) handleCommitFailureWithRetry(ctx context.Context, failed *model.CommitMessage, commitErr error, retryCount int) (message *model.CommitMessage, committed bool, err error) {
+	if isCancelled(ctx, commitErr) {
+		return nil, false, commitErr
+	}
 	const maxCommitRetries = 3
 	if retryCount >= maxCommitRetries {
-		return nil, fmt.Errorf("commit failed after %d retries: %w", maxCommitRetries, commitErr)
+		return nil, false, fmt.Errorf("commit failed after %d retries: %w", maxCommitRetries, commitErr)
 	}
 
 	// Display error message
 	fmt.Printf("\nError creating commit: %s\n", repository.FormatErrorForDisplay(commitErr))
 
 	// Prompt for retry/edit/cancel
-	choice, err := ui.PromptCommitFailureChoice(s.reader)
+	choice, err := s.prompter.PromptCommitFailureChoice(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to prompt for commit failure choice: %w", err)
+		return nil, false, fmt.Errorf("failed to prompt for commit failure choice: %w", err)
 	}
 
 	switch choice {
 	case ui.RetryCommit:
 		// Retry commit with same message
-		if err := s.gitRepo.CreateCommit(ctx, message); err != nil {
-			return s.handleCommitFailureWithRetry(ctx, message, err, retryCount+1)
+		if err := s.commit(ctx, failed); err != nil {
+			return s.handleCommitFailureWithRetry(ctx, failed, err, retryCount+1)
 		}
-		utils.Logger.Debug().Msg("Commit created successfully after retry")
-		fmt.Println("✓ Commit created successfully")
-		return message, utils.ErrCommitAlreadyCreated
+		return failed, true, nil
 
 	case ui.EditMessage:
 		// Fall back to accept and edit flow - convert CommitMessage to PrefilledCommitMessage
-		prefilled := s.commitMessageToPrefilled(message)
-		return s.promptCommitMessage(&prefilled)
+		prefilled := s.commitMessageToPrefilled(failed)
+		return s.promptUncommitted(ctx, &prefilled)
 
 	case ui.CancelCommit:
 		// User cancelled - return error to trigger staging state restoration
-		return nil, fmt.Errorf("commit cancelled by user after failure")
+		return nil, false, fmt.Errorf("commit failed: %w", utils.ErrUserCancelled)
 
 	default:
 		// Should not happen
-		return nil, fmt.Errorf("unknown commit failure choice: %v", choice)
+		return nil, false, fmt.Errorf("unknown commit failure choice: %v", choice)
 	}
-}
-
-// parseAIMessageToPrefilled converts an AI-generated message string into PrefilledCommitMessage structure
-func (s *CommitService) parseAIMessageToPrefilled(aiMessage string) ui.PrefilledCommitMessage {
-	prefilled := ui.PrefilledCommitMessage{}
-
-	lines := strings.Split(strings.TrimSpace(aiMessage), "\n")
-	if len(lines) == 0 {
-		return prefilled
-	}
-
-	// Parse header (first line): type(scope): subject
-	header := lines[0]
-	parts := strings.SplitN(header, ":", 2)
-	if len(parts) == 2 {
-		typeScope := strings.TrimSpace(parts[0])
-		prefilled.Subject = strings.TrimSpace(parts[1])
-
-		// Parse type and scope
-		if strings.Contains(typeScope, "(") && strings.Contains(typeScope, ")") {
-			openIdx := strings.Index(typeScope, "(")
-			closeIdx := strings.Index(typeScope, ")")
-			prefilled.Type = strings.TrimSpace(typeScope[:openIdx])
-			prefilled.Scope = strings.TrimSpace(typeScope[openIdx+1 : closeIdx])
-		} else {
-			prefilled.Type = strings.TrimSpace(typeScope)
-		}
-	}
-
-	// Parse body and footer (if present)
-	if len(lines) > 1 {
-		var bodyLines []string
-		var footerLines []string
-		inFooter := false
-
-		for i := 1; i < len(lines); i++ {
-			line := lines[i]
-			if line == "" {
-				if len(bodyLines) > 0 {
-					inFooter = true
-				}
-				continue
-			}
-			if inFooter {
-				footerLines = append(footerLines, line)
-			} else {
-				bodyLines = append(bodyLines, line)
-			}
-		}
-
-		if len(bodyLines) > 0 {
-			prefilled.Body = strings.Join(bodyLines, "\n")
-		}
-		if len(footerLines) > 0 {
-			prefilled.Footer = strings.Join(footerLines, "\n")
-		}
-	}
-
-	return prefilled
 }
 
 // commitMessageToPrefilled converts a CommitMessage to PrefilledCommitMessage

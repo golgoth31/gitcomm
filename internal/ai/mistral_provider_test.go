@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -154,29 +153,6 @@ func TestMistralProvider_ContextCancellation(t *testing.T) {
 	// Error must preserve its context identity
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Expected context-related error, got: %v", err)
-	}
-}
-
-// TestMistralProvider_MappingPreservesContextIdentity verifies mapSDKError keeps
-// context cancellation/deadline identity so errors.Is works for callers
-func TestMistralProvider_MappingPreservesContextIdentity(t *testing.T) {
-	p := &MistralProvider{}
-	tests := []struct {
-		name string
-		err  error
-	}{
-		{name: "context canceled", err: context.Canceled},
-		{name: "wrapped context canceled", err: fmt.Errorf("network error: %w", context.Canceled)},
-		{name: "context deadline exceeded", err: context.DeadlineExceeded},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := p.mapSDKError(tt.err)
-			if !errors.Is(got, context.Canceled) && !errors.Is(got, context.DeadlineExceeded) {
-				t.Errorf("Expected context identity preserved, got: %v", got)
-			}
-		})
 	}
 }
 

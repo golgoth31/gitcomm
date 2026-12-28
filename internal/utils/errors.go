@@ -35,15 +35,11 @@ var (
 	// ErrStagingStateInvalid indicates captured staging state is invalid or corrupted
 	ErrStagingStateInvalid = errors.New("staging state invalid: captured state is invalid or corrupted")
 
-	// ErrRestorationPlanInvalid indicates restoration plan is invalid (e.g., files don't exist)
-	ErrRestorationPlanInvalid = errors.New("restoration plan invalid: plan is invalid or cannot be executed")
-
 	// ErrInterruptedDuringStaging indicates CLI was interrupted while staging was in progress
 	ErrInterruptedDuringStaging = errors.New("interrupted during staging: CLI was interrupted while staging was in progress. Staging state has been restored")
 
-	// ErrCommitAlreadyCreated indicates the commit was already created (e.g., via AcceptAndCommit)
-	// This is a sentinel error that should be handled by skipping further commit processing
-	ErrCommitAlreadyCreated = errors.New("commit already created")
+	// ErrUserCancelled indicates the user aborted a prompt (Ctrl+C) or chose to cancel
+	ErrUserCancelled = errors.New("cancelled by user")
 )
 
 // WrapError wraps an error with additional context

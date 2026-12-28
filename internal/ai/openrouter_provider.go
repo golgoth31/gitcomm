@@ -9,12 +9,10 @@ import (
 	"github.com/golgoth31/gitcomm/pkg/ai/prompt"
 	"github.com/golgoth31/gitcomm/pkg/conventional"
 	"github.com/openai/openai-go/v4"
-	"github.com/openai/openai-go/v4/option"
 )
 
 const openRouterDefaultBaseURL = "https://openrouter.ai/api/v1"
 const openRouterDefaultModel = "openrouter/auto"
-const openRouterDefaultTimeout = defaultAITimeout
 
 // OpenRouterProvider implements AIProvider for OpenRouter
 type OpenRouterProvider struct {
@@ -36,27 +34,9 @@ func NewOpenRouterProvider(config *model.AIProviderConfig) AIProvider {
 		utils.Logger.Debug().Msg("OpenRouter API key not provided")
 	}
 
-	baseURL := config.Endpoint
-	if baseURL == "" {
-		baseURL = openRouterDefaultBaseURL
-	}
-
-	timeout := providerTimeout(config.Timeout)
-	clientOptions := []option.RequestOption{
-		option.WithAPIKey(config.APIKey),
-		option.WithBaseURL(baseURL),
-		option.WithHTTPClient(newAIHTTPClient(timeout)),
-		option.WithRequestTimeout(timeout),
-	}
-	if endpointUsesLoopbackHTTP(baseURL) {
-		clientOptions = append(clientOptions, option.WithUnsafeAllowHTTP())
-	}
-
-	client := openai.NewClient(clientOptions...)
-
 	return &OpenRouterProvider{
 		config:    config,
-		client:    client,
+		client:    newOpenAIClient(config, openRouterDefaultBaseURL),
 		generator: prompt.NewUnifiedPromptGenerator(),
 		validator: conventional.NewValidator(),
 	}
@@ -68,11 +48,7 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		return "", fmt.Errorf("%w: OpenRouter API key not configured", utils.ErrAIProviderUnavailable)
 	}
 
-	baseURL := p.config.Endpoint
-	if baseURL == "" {
-		baseURL = openRouterDefaultBaseURL
-	}
-	if err := validateProviderEndpoint(baseURL); err != nil {
+	if err := validateProviderEndpoint(endpointOrDefault(p.config.Endpoint, openRouterDefaultBaseURL)); err != nil {
 		return "", err
 	}
 
@@ -132,11 +108,11 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		return "", fmt.Errorf("%w: model refused to respond: %s", utils.ErrAIProviderUnavailable, choice.Message.Refusal)
 	}
 
+	if choice.FinishReason == "length" {
+		return "", errResponseTruncated
+	}
 	content := choice.Message.Content
 	if content == "" {
-		if choice.FinishReason == "length" {
-			return "", fmt.Errorf("%w: response truncated (increase max_tokens)", utils.ErrAIProviderUnavailable)
-		}
 		return "", fmt.Errorf("%w: empty response from API (finish_reason: %s)", utils.ErrAIProviderUnavailable, choice.FinishReason)
 	}
 
