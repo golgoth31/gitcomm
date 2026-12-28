@@ -65,6 +65,10 @@ Location: `~/.gitcomm/config.yaml` (see `configs/config.yaml.example`)
 - Created with 0600 permissions on first run; refused if group or others can access it
 - Custom endpoints must use HTTPS, except loopback
 
+## Releases
+
+release-please keeps a release PR up to date from the Conventional Commits on `main`. Merging that PR updates `CHANGELOG.md`, creates the tag and GitHub release, and builds the binaries with GoReleaser (`.github/workflows/release.yml`). Do not create tags or changelog versions by hand. `fix` bumps the patch version, `feat` the minor version, and `!` or a `BREAKING CHANGE:` footer the major version.
+
 ## Coding Conventions (from project constitution)
 
 - **TDD is mandatory**: Red-Green-Refactor cycle for core business logic

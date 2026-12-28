@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## 3.0.0 upgrade notes
 
 ### Breaking
 - Configuration errors are fatal: invalid YAML, placeholders, `timeout` or `max_tokens`, and a config file that group or others can access (fix with `chmod 600`)
@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AI responses cut off by `max_tokens` are rejected instead of being offered as complete
 - Declining the long body warning returns to the editor instead of discarding the body
 - Errors from git at startup and while staging include git's own message
+
+## 2.5.0 and earlier
 
 ### Added
 - **Explicit Commit Error Messages**: Git operation failures now display explicit error details instead of generic messages
