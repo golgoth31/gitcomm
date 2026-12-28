@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0](https://github.com/golgoth31/gitcomm/compare/v2.5.0...v3.0.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **security:** ANTHROPIC_BASE_URL and OPENAI_BASE_URL are ignored; set endpoint instead. Invalid timeout, max_tokens and placeholder values are fatal. Cancelling exits with code 130.
+
+### Bug Fixes
+
+* **deps:** update module charm.land/lipgloss/v2 to v2.1.1 ([#31](https://github.com/golgoth31/gitcomm/issues/31)) ([bee04c9](https://github.com/golgoth31/gitcomm/commit/bee04c95f334028df87ba34ce9d53ff85ee291f4))
+* **deps:** update module github.com/anthropics/anthropic-sdk-go to v1.84.0 ([#27](https://github.com/golgoth31/gitcomm/issues/27)) ([aad2b4c](https://github.com/golgoth31/gitcomm/commit/aad2b4c2638390d9e66b54cc4c3ecb240d3cc9d6))
+* **deps:** update module github.com/anthropics/anthropic-sdk-go to v2 ([#29](https://github.com/golgoth31/gitcomm/issues/29)) ([4afab7f](https://github.com/golgoth31/gitcomm/commit/4afab7fda6ac06c29fe7f38cc6998c7d4da0c357))
+* **deps:** update module github.com/anthropics/anthropic-sdk-go to v2 ([#34](https://github.com/golgoth31/gitcomm/issues/34)) ([9727f55](https://github.com/golgoth31/gitcomm/commit/9727f55e70ef7d038dd08e959b96159366fd18c4))
+* **deps:** update module github.com/go-git/gcfg/v2 to v2.0.3 ([#32](https://github.com/golgoth31/gitcomm/issues/32)) ([98b3fc6](https://github.com/golgoth31/gitcomm/commit/98b3fc6e780153999597c8649149b5d777333276))
+* **deps:** update module github.com/openai/openai-go/v3 to v3.90.0 ([#28](https://github.com/golgoth31/gitcomm/issues/28)) ([f0f7649](https://github.com/golgoth31/gitcomm/commit/f0f764995c93a2359a76dadf6ada1ed5f3816371))
+* **deps:** update module github.com/openai/openai-go/v3 to v4 ([#33](https://github.com/golgoth31/gitcomm/issues/33)) ([dfccd6a](https://github.com/golgoth31/gitcomm/commit/dfccd6a1a7753680d92694c04c6aada684a34fac))
+* **deps:** update module github.com/openai/openai-go/v3 to v4 ([#35](https://github.com/golgoth31/gitcomm/issues/35)) ([9752bba](https://github.com/golgoth31/gitcomm/commit/9752bba02ae93155224c5e0cf145f7b20b6c97b1))
+* **security:** close gaps left by the hardening change ([#46](https://github.com/golgoth31/gitcomm/issues/46)) ([5e289d4](https://github.com/golgoth31/gitcomm/commit/5e289d4a97c795b837cd519cbe7115a669cf54e0))
+* **security:** harden config, git operations, and AI providers ([#36](https://github.com/golgoth31/gitcomm/issues/36)) ([76499c0](https://github.com/golgoth31/gitcomm/commit/76499c053c2796ac69abb92918ed5c13b96470bd))
+* **security:** redact secrets in hunk headers ([#54](https://github.com/golgoth31/gitcomm/issues/54)) ([62ff34a](https://github.com/golgoth31/gitcomm/commit/62ff34a1b2fa8e7dd0e99a72e1ed20ff4f4a2803))
+* **security:** redact sensitive lines unless known to be harmless ([#52](https://github.com/golgoth31/gitcomm/issues/52)) ([0f27045](https://github.com/golgoth31/gitcomm/commit/0f270454503ab37020d28e3a53f9233275688e9c))
+
 ## 3.0.0 upgrade notes
 
 ### Breaking
