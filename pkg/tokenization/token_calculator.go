@@ -1,6 +1,8 @@
 package tokenization
 
 import (
+	"strings"
+
 	"github.com/golgoth31/gitcomm/internal/model"
 )
 
@@ -25,4 +27,32 @@ func NewTokenCalculator(provider string) TokenCalculator {
 	default:
 		return NewFallbackTokenCalculator()
 	}
+}
+
+func repositoryStateText(state *model.RepositoryState) string {
+	if state == nil {
+		return ""
+	}
+	if state.RawDiff != "" {
+		return state.RawDiff
+	}
+
+	var sb strings.Builder
+	for _, file := range state.StagedFiles {
+		sb.WriteString(file.Path)
+		sb.WriteByte(' ')
+		sb.WriteString(file.Status)
+		sb.WriteByte(' ')
+		sb.WriteString(file.Diff)
+		sb.WriteByte('\n')
+	}
+	for _, file := range state.UnstagedFiles {
+		sb.WriteString(file.Path)
+		sb.WriteByte(' ')
+		sb.WriteString(file.Status)
+		sb.WriteByte(' ')
+		sb.WriteString(file.Diff)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
 }

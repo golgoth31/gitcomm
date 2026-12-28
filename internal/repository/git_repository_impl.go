@@ -1,9 +1,11 @@
 package repository
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,10 @@ import (
 const (
 	// maxDiffSize is the maximum character count for diff content before showing metadata only
 	maxDiffSize = 5000
+	// maxRawDiffSize is the maximum character count for condensed rtk diffs sent to AI
+	maxRawDiffSize = 50000
+	// maxMetadataReadBytes caps how much of a large file is read when counting lines
+	maxMetadataReadBytes = 64 * 1024
 	// minGitMajor is the minimum required git major version
 	minGitMajor = 2
 	// minGitMinor is the minimum required git minor version (for SSH signing support)
@@ -42,6 +48,7 @@ type gitRepositoryImpl struct {
 	useRTK bool                    // Whether to proxy git commands through rtk
 	config *gitconfig.GitConfig    // Git configuration
 	signer *gitconfig.CommitSigner // Commit signer configuration
+	noSign bool                    // When true, pass --no-gpg-sign even if git config enables signing
 }
 
 // NewGitRepository creates a new GitRepository implementation using external git CLI.
@@ -62,18 +69,17 @@ func NewGitRepository(repoPath string, noSign bool, noRTK bool) (GitRepository, 
 	var rtkBin string
 	var useRTK bool
 	if !noRTK {
-		if rtkPath, rtkErr := exec.LookPath("rtk"); rtkErr == nil {
+		if rtkPath, rtkErr := exec.LookPath("rtk"); rtkErr == nil && isRTKGitProxy(rtkPath) {
 			rtkBin = rtkPath
 			useRTK = true
 			utils.Logger.Debug().Str("rtk", rtkPath).Msg("rtk found, proxying git commands through rtk")
 		} else {
-			utils.Logger.Debug().Msg("rtk not found, using git directly")
+			utils.Logger.Debug().Msg("rtk not found or not a git proxy, using git directly")
 		}
 	} else {
 		utils.Logger.Debug().Msg("rtk disabled by --no-rtk flag")
 	}
 
-	// Find git repository root
 	path := repoPath
 	if path == "" {
 		var err error
@@ -83,23 +89,13 @@ func NewGitRepository(repoPath string, noSign bool, noRTK bool) (GitRepository, 
 		}
 	}
 
-	// Walk up to find .git directory
-	gitPath := path
-	for {
-		gitDir := filepath.Join(gitPath, ".git")
-		if info, err := os.Stat(gitDir); err == nil && info.IsDir() {
-			path = gitPath
-			break
-		}
-		parent := filepath.Dir(gitPath)
-		if parent == gitPath {
-			return nil, utils.ErrNotGitRepository
-		}
-		gitPath = parent
+	root, err := resolveRepoRoot(gitBin, path)
+	if err != nil {
+		return nil, err
 	}
+	path = root
 
-	// Extract git config BEFORE opening repository (FR-001, FR-002)
-	extractor := gitconfig.NewFileConfigExtractor()
+	extractor := gitconfig.NewCLIConfigExtractor(gitBin)
 	gitConfig := extractor.Extract(path)
 
 	// Prepare commit signer if SSH signing is configured
@@ -112,6 +108,7 @@ func NewGitRepository(repoPath string, noSign bool, noRTK bool) (GitRepository, 
 		useRTK: useRTK,
 		config: gitConfig,
 		signer: signer,
+		noSign: noSign,
 	}, nil
 }
 
@@ -197,22 +194,18 @@ func (r *gitRepositoryImpl) runGitCommand(ctx context.Context, bin string, viaRT
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	// Capture the full command line for logging before execution
-	fullCmd := cmd.String()
-
 	startTime := time.Now()
 	err := cmd.Run()
 	duration := time.Since(startTime)
 
-	// Determine git subcommand for error categorization
 	subcommand := ""
 	if len(args) > 0 {
 		subcommand = args[0]
 	}
 
-	// Log execution (FR-018)
 	logEvent := utils.Logger.Debug().
-		Str("exec", fullCmd).
+		Str("subcommand", subcommand).
+		Int("argc", len(args)).
 		Dur("duration", duration)
 
 	if err != nil {
@@ -266,40 +259,38 @@ func categorizeError(command string, args []string, exitCode int, stderr string)
 }
 
 // parseStatus parses `git status --porcelain=v1` output into staged and unstaged file lists.
-// Porcelain v1 format: "XY PATH" or "XY ORIG_PATH -> PATH" for renames.
-// X = staging area status, Y = worktree status.
+// Supports both newline porcelain and NUL-terminated `-z` porcelain.
 func parseStatus(output string) (staged []model.FileChange, unstaged []model.FileChange) {
+	if strings.Contains(output, "\x00") {
+		return parseStatusZ(output)
+	}
+
 	staged = []model.FileChange{}
 	unstaged = []model.FileChange{}
 
 	lines := strings.Split(output, "\n")
 	for _, line := range lines {
 		if len(line) < 4 {
-			// Minimum: "XY P" (2 status chars + space + at least 1 char path)
 			continue
 		}
 
-		// Porcelain v1 format requires position 2 to be a space separator.
-		// This also filters rtk summary lines (e.g., "ok ✓") that don't follow the format.
 		if line[2] != ' ' {
 			continue
 		}
 
-		x := line[0] // Staging area status
-		y := line[1] // Worktree status
+		x := line[0]
+		y := line[1]
 
-		// Validate X and Y are valid porcelain status codes
 		if !isValidPorcelainCode(x) || !isValidPorcelainCode(y) {
 			continue
 		}
 
-		rawPath := line[3:]
+		rawPath := unquotePorcelainPath(line[3:])
 
-		// Handle renames/copies: "ORIG_PATH -> PATH"
 		filePath := rawPath
 		if strings.Contains(rawPath, " -> ") {
 			parts := strings.SplitN(rawPath, " -> ", 2)
-			filePath = parts[1]
+			filePath = unquotePorcelainPath(parts[1])
 		}
 
 		// Staged files: X is not ' ', not '?', not '!'
@@ -327,6 +318,60 @@ func parseStatus(output string) (staged []model.FileChange, unstaged []model.Fil
 	}
 
 	return staged, unstaged
+}
+
+func parseStatusZ(output string) (staged []model.FileChange, unstaged []model.FileChange) {
+	staged = []model.FileChange{}
+	unstaged = []model.FileChange{}
+
+	parts := strings.Split(output, "\x00")
+	for i := 0; i < len(parts); i++ {
+		entry := parts[i]
+		if len(entry) < 4 || entry[2] != ' ' {
+			continue
+		}
+		x := entry[0]
+		y := entry[1]
+		if !isValidPorcelainCode(x) || !isValidPorcelainCode(y) {
+			continue
+		}
+
+		// With -z, rename/copy records are "XY DEST NUL ORIG NUL".
+		filePath := entry[3:]
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			if i+1 < len(parts) {
+				i++ // consume original path
+			}
+		}
+
+		if x != ' ' && x != '?' && x != '!' {
+			staged = append(staged, model.FileChange{
+				Path:   filePath,
+				Status: porcelainStatusToString(x),
+			})
+		}
+		if y != ' ' {
+			status := porcelainStatusToString(y)
+			if y == '?' {
+				status = "added"
+			}
+			unstaged = append(unstaged, model.FileChange{
+				Path:   filePath,
+				Status: status,
+			})
+		}
+	}
+	return staged, unstaged
+}
+
+func unquotePorcelainPath(path string) string {
+	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		unquoted, err := strconv.Unquote(path)
+		if err == nil {
+			return unquoted
+		}
+	}
+	return path
 }
 
 // parseDiff parses `git diff --cached --unified=0` output into a per-file diff map.
@@ -405,7 +450,10 @@ func (r *gitRepositoryImpl) isBinaryFile(filePath string) bool {
 	}
 
 	// Read first 512 bytes and check for NUL bytes
-	fullPath := filepath.Join(r.path, filePath)
+	fullPath, err := safeRepoPath(r.path, filePath)
+	if err != nil {
+		return false
+	}
 	file, err := os.Open(fullPath)
 	if err != nil {
 		return false
@@ -484,7 +532,7 @@ func (r *gitRepositoryImpl) GetRepositoryState(ctx context.Context) (*model.Repo
 	}
 
 	// Get status (porcelain format for structured parsing — rtk preserves this format)
-	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1")
+	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get status: %w", err)
 	}
@@ -510,27 +558,32 @@ func (r *gitRepositoryImpl) GetRepositoryState(ctx context.Context) (*model.Repo
 		// No per-file diff parsing needed — rtk produces a human/LLM-optimized format.
 		diffOut, _, err := r.execGit(ctx, "diff", "--cached")
 		if err != nil {
-			utils.Logger.Debug().Err(err).Msg("Failed to get staged diffs via rtk, continuing with empty diff")
-		} else {
-			state.RawDiff = strings.TrimSpace(diffOut)
-			utils.Logger.Debug().Str("raw_diff", state.RawDiff).Msg("rtk diff output captured for AI prompt")
+			return nil, fmt.Errorf("failed to get staged diffs: %w", err)
 		}
+		raw := strings.TrimSpace(diffOut)
+		if len(raw) > maxRawDiffSize {
+			raw = raw[:maxRawDiffSize] + "\n[diff truncated]"
+		}
+		state.RawDiff = raw
+		utils.Logger.Debug().Int("raw_diff_len", len(state.RawDiff)).Msg("rtk diff output captured for AI prompt")
 	} else {
-		// Without rtk: parse diffs per file from raw git output
 		diffOut, _, err := r.execGit(ctx, "diff", "--cached", "--unified=0")
 		if err != nil {
-			utils.Logger.Debug().Err(err).Msg("Failed to get staged diffs, continuing with empty diffs")
-			diffOut = ""
+			return nil, fmt.Errorf("failed to get staged diffs: %w", err)
 		}
 
 		diffs := parseDiff(diffOut)
 
 		for i, file := range state.StagedFiles {
-			if r.isBinaryFile(file.Path) {
-				state.StagedFiles[i].Diff = "" // Binary files have empty diff
-			} else if diff, ok := diffs[file.Path]; ok {
-				state.StagedFiles[i].Diff = r.applySizeLimit(diff, file.Path, file.Status)
+			diff, ok := diffs[file.Path]
+			if !ok {
+				continue
 			}
+			if diff == "" || r.isBinaryFile(file.Path) {
+				state.StagedFiles[i].Diff = ""
+				continue
+			}
+			state.StagedFiles[i].Diff = r.applySizeLimit(diff, file.Path, file.Status)
 		}
 	}
 
@@ -539,7 +592,7 @@ func (r *gitRepositoryImpl) GetRepositoryState(ctx context.Context) (*model.Repo
 
 // CaptureStagingState captures the current staging state of the repository for restoration purposes
 func (r *gitRepositoryImpl) CaptureStagingState(ctx context.Context) (*model.StagingState, error) {
-	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1")
+	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get status: %w", err)
 	}
@@ -558,22 +611,21 @@ func (r *gitRepositoryImpl) CaptureStagingState(ctx context.Context) (*model.Sta
 	}, nil
 }
 
-// CreateCommit creates a git commit with the given message
+// CreateCommit creates a git commit with the given message.
+// The message is passed on stdin (-F -) so it never appears on the process argv.
+// When SSH signing is enabled, a signing failure is returned to the caller (fail-closed).
 func (r *gitRepositoryImpl) CreateCommit(ctx context.Context, message *model.CommitMessage) error {
-	// Format commit message
 	formatter := &formattingService{}
 	commitMsg := formatter.format(message)
 
-	// Add signoff if needed
 	if message.Signoff {
-		userName := r.config.UserName
-		userEmail := r.config.UserEmail
+		userName := sanitizeGitIdentity(r.config.UserName)
+		userEmail := sanitizeGitIdentity(r.config.UserEmail)
 		if userName != "" && userEmail != "" {
 			commitMsg += fmt.Sprintf("\n\nSigned-off-by: %s <%s>", userName, userEmail)
 		}
 	}
 
-	// Build commit command with author env vars
 	commitEnv := append(os.Environ(),
 		"GIT_AUTHOR_NAME="+r.config.UserName,
 		"GIT_AUTHOR_EMAIL="+r.config.UserEmail,
@@ -581,35 +633,24 @@ func (r *gitRepositoryImpl) CreateCommit(ctx context.Context, message *model.Com
 		"GIT_COMMITTER_EMAIL="+r.config.UserEmail,
 	)
 
-	// If signing is enabled, try signed commit first.
-	// Signed commits use git's -c flag which rtk doesn't support, so always use git directly.
 	if r.signer.Enabled {
 		signArgs := []string{
 			"-c", "gpg.format=ssh",
 			"-c", "user.signingkey=" + r.signer.PublicKeyPath,
 			"-c", "commit.gpgsign=true",
-			"commit", "-S", "-m", commitMsg,
+			"commit", "-S", "-F", "-",
 		}
-
-		err := r.execGitWithEnvRaw(ctx, commitEnv, signArgs...)
-		if err != nil {
-			// Check if error is signing-related; if so, retry without signing
-			errStr := err.Error()
-			if strings.Contains(errStr, "signing") ||
-				strings.Contains(errStr, "gpg") ||
-				strings.Contains(errStr, "sign") {
-				utils.Logger.Debug().Err(err).Msg("SSH signing failed, creating unsigned commit")
-			} else {
-				return fmt.Errorf("failed to create signed commit: %w", err)
-			}
-		} else {
-			return nil // Signed commit succeeded
+		if err := r.execGitWithEnvRaw(ctx, commitEnv, commitMsg, signArgs...); err != nil {
+			return fmt.Errorf("failed to create signed commit: %w", err)
 		}
+		return nil
 	}
 
-	// Unsigned commit (or signing fallback)
-	unsignedArgs := []string{"commit", "-m", commitMsg}
-	if err := r.execGitWithEnv(ctx, commitEnv, unsignedArgs...); err != nil {
+	unsignedArgs := []string{"commit", "-F", "-"}
+	if r.noSign {
+		unsignedArgs = []string{"commit", "--no-gpg-sign", "-F", "-"}
+	}
+	if err := r.execGitWithEnv(ctx, commitEnv, commitMsg, unsignedArgs...); err != nil {
 		return fmt.Errorf("failed to create commit: %w", err)
 	}
 
@@ -619,7 +660,7 @@ func (r *gitRepositoryImpl) CreateCommit(ctx context.Context, message *model.Com
 // execGitWithEnv executes a git command with custom environment variables.
 // Used for commit commands that need GIT_AUTHOR_NAME/EMAIL and signing config.
 // Commit commands are fire-and-forget, so they are proxied through rtk when available.
-func (r *gitRepositoryImpl) execGitWithEnv(ctx context.Context, env []string, args ...string) error {
+func (r *gitRepositoryImpl) execGitWithEnv(ctx context.Context, env []string, stdin string, args ...string) error {
 	// Handle nil context gracefully
 	if ctx == nil {
 		ctx = context.Background()
@@ -637,11 +678,12 @@ func (r *gitRepositoryImpl) execGitWithEnv(ctx context.Context, env []string, ar
 		cmd = exec.CommandContext(ctx, r.gitBin, allArgs...)
 	}
 	cmd.Env = env
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-
-	fullCmd := cmd.String()
 
 	startTime := time.Now()
 	err := cmd.Run()
@@ -657,7 +699,8 @@ func (r *gitRepositoryImpl) execGitWithEnv(ctx context.Context, env []string, ar
 	}
 
 	logEvent := utils.Logger.Debug().
-		Str("exec", fullCmd).
+		Str("subcommand", subcommand).
+		Int("argc", len(args)).
 		Dur("duration", duration)
 
 	if err != nil {
@@ -677,7 +720,7 @@ func (r *gitRepositoryImpl) execGitWithEnv(ctx context.Context, env []string, ar
 
 // execGitWithEnvRaw executes a git command with custom environment variables, bypassing rtk.
 // Required for signed commits which use git's -c flag (rtk doesn't support -c).
-func (r *gitRepositoryImpl) execGitWithEnvRaw(ctx context.Context, env []string, args ...string) error {
+func (r *gitRepositoryImpl) execGitWithEnvRaw(ctx context.Context, env []string, stdin string, args ...string) error {
 	// Handle nil context gracefully
 	if ctx == nil {
 		ctx = context.Background()
@@ -686,11 +729,12 @@ func (r *gitRepositoryImpl) execGitWithEnvRaw(ctx context.Context, env []string,
 	allArgs := append([]string{"-C", r.path}, args...)
 	cmd := exec.CommandContext(ctx, r.gitBin, allArgs...)
 	cmd.Env = env
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-
-	fullCmd := cmd.String()
 
 	startTime := time.Now()
 	err := cmd.Run()
@@ -706,7 +750,8 @@ func (r *gitRepositoryImpl) execGitWithEnvRaw(ctx context.Context, env []string,
 	}
 
 	logEvent := utils.Logger.Debug().
-		Str("exec", fullCmd).
+		Str("subcommand", subcommand).
+		Int("argc", len(args)).
 		Dur("duration", duration)
 
 	if err != nil {
@@ -737,130 +782,68 @@ func (r *gitRepositoryImpl) StageAllFiles(ctx context.Context) error {
 func (r *gitRepositoryImpl) StageModifiedFiles(ctx context.Context) (*model.AutoStagingResult, error) {
 	startTime := time.Now()
 
-	// Get current status
-	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1")
+	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get status: %w", err)
 	}
 
-	// Filter modified files (not untracked) from worktree
+	_, unstaged := parseStatus(statusOut)
 	var filesToStage []string
-	lines := strings.Split(statusOut, "\n")
-	for _, line := range lines {
-		if len(line) < 4 || line[2] != ' ' {
+	for _, file := range unstaged {
+		// Untracked files are mapped as "added"; skip them unless -a is used.
+		if file.Status == "added" {
 			continue
 		}
-		x := line[0]
-		y := line[1]
-		if !isValidPorcelainCode(x) || !isValidPorcelainCode(y) {
-			continue
-		}
-		// Stage only modified worktree files (not untracked '?' or unmodified ' ')
-		if y != ' ' && y != '?' {
-			rawPath := line[3:]
-			if strings.Contains(rawPath, " -> ") {
-				parts := strings.SplitN(rawPath, " -> ", 2)
-				rawPath = parts[1]
-			}
-			filesToStage = append(filesToStage, rawPath)
-		}
+		filesToStage = append(filesToStage, file.Path)
 	}
 
-	if len(filesToStage) == 0 {
-		return &model.AutoStagingResult{
-			StagedFiles: []string{},
-			FailedFiles: []model.StagingFailure{},
-			Success:     true,
-			Duration:    time.Since(startTime),
-		}, nil
-	}
-
-	var stagedFiles []string
-	var failedFiles []model.StagingFailure
-
-	for _, file := range filesToStage {
-		_, _, err := r.execGit(ctx, "add", "--", file)
-		if err != nil {
-			failedFiles = append(failedFiles, model.StagingFailure{
-				FilePath:  file,
-				Error:     err,
-				ErrorType: "other",
-			})
-		} else {
-			stagedFiles = append(stagedFiles, file)
-		}
-	}
-
-	// If any file failed, abort and restore
-	if len(failedFiles) > 0 {
-		if len(stagedFiles) > 0 {
-			rollbackArgs := append([]string{"reset", "HEAD", "--"}, stagedFiles...)
-			_, _, _ = r.execGit(ctx, rollbackArgs...)
-		}
-		return &model.AutoStagingResult{
-			StagedFiles: []string{},
-			FailedFiles: failedFiles,
-			Success:     false,
-			Duration:    time.Since(startTime),
-		}, fmt.Errorf("%w: failed to stage %d file(s)", utils.ErrStagingFailed, len(failedFiles))
-	}
-
-	return &model.AutoStagingResult{
-		StagedFiles: stagedFiles,
-		FailedFiles: []model.StagingFailure{},
-		Success:     true,
-		Duration:    time.Since(startTime),
-	}, nil
+	return r.stageFiles(ctx, filesToStage, startTime)
 }
 
 // StageAllFilesIncludingUntracked stages all modified and untracked files in the repository (equivalent to git add -A)
 func (r *gitRepositoryImpl) StageAllFilesIncludingUntracked(ctx context.Context) (*model.AutoStagingResult, error) {
 	startTime := time.Now()
 
-	// Get current status
-	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1")
+	statusOut, _, err := r.execGit(ctx, "status", "--porcelain=v1", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get status: %w", err)
 	}
 
-	// Filter all changed files from worktree (including untracked)
+	_, unstaged := parseStatus(statusOut)
 	var filesToStage []string
-	lines := strings.Split(statusOut, "\n")
-	for _, line := range lines {
-		if len(line) < 4 || line[2] != ' ' {
-			continue
-		}
-		x := line[0]
-		y := line[1]
-		if !isValidPorcelainCode(x) || !isValidPorcelainCode(y) {
-			continue
-		}
-		// Stage all worktree files that are not unmodified
-		if y != ' ' {
-			rawPath := line[3:]
-			if strings.Contains(rawPath, " -> ") {
-				parts := strings.SplitN(rawPath, " -> ", 2)
-				rawPath = parts[1]
-			}
-			filesToStage = append(filesToStage, rawPath)
-		}
+	for _, file := range unstaged {
+		filesToStage = append(filesToStage, file.Path)
 	}
 
+	return r.stageFiles(ctx, filesToStage, startTime)
+}
+
+func (r *gitRepositoryImpl) stageFiles(ctx context.Context, filesToStage []string, startTime time.Time) (*model.AutoStagingResult, error) {
 	if len(filesToStage) == 0 {
 		return &model.AutoStagingResult{
-			StagedFiles: []string{},
-			FailedFiles: []model.StagingFailure{},
-			Success:     true,
-			Duration:    time.Since(startTime),
-		}, nil
+				StagedFiles: []string{},
+				FailedFiles: []model.StagingFailure{},
+				Success:     true,
+				Duration:    time.Since(startTime),
+			},
+			nil
+	}
+
+	addArgs := append([]string{"add", "--"}, filesToStage...)
+	if _, _, err := r.execGit(ctx, addArgs...); err == nil {
+		return &model.AutoStagingResult{
+				StagedFiles: filesToStage,
+				FailedFiles: []model.StagingFailure{},
+				Success:     true,
+				Duration:    time.Since(startTime),
+			},
+			nil
 	}
 
 	var stagedFiles []string
 	var failedFiles []model.StagingFailure
-
 	for _, file := range filesToStage {
-		_, _, err := r.execGit(ctx, "add", "--", file)
-		if err != nil {
+		if _, _, err := r.execGit(ctx, "add", "--", file); err != nil {
 			failedFiles = append(failedFiles, model.StagingFailure{
 				FilePath:  file,
 				Error:     err,
@@ -871,26 +854,27 @@ func (r *gitRepositoryImpl) StageAllFilesIncludingUntracked(ctx context.Context)
 		}
 	}
 
-	// If any file failed, abort and restore
 	if len(failedFiles) > 0 {
 		if len(stagedFiles) > 0 {
 			rollbackArgs := append([]string{"reset", "HEAD", "--"}, stagedFiles...)
 			_, _, _ = r.execGit(ctx, rollbackArgs...)
 		}
 		return &model.AutoStagingResult{
-			StagedFiles: []string{},
-			FailedFiles: failedFiles,
-			Success:     false,
-			Duration:    time.Since(startTime),
-		}, fmt.Errorf("%w: failed to stage %d file(s)", utils.ErrStagingFailed, len(failedFiles))
+				StagedFiles: []string{},
+				FailedFiles: failedFiles,
+				Success:     false,
+				Duration:    time.Since(startTime),
+			},
+			fmt.Errorf("%w: failed to stage %d file(s)", utils.ErrStagingFailed, len(failedFiles))
 	}
 
 	return &model.AutoStagingResult{
-		StagedFiles: stagedFiles,
-		FailedFiles: []model.StagingFailure{},
-		Success:     true,
-		Duration:    time.Since(startTime),
-	}, nil
+			StagedFiles: stagedFiles,
+			FailedFiles: []model.StagingFailure{},
+			Success:     true,
+			Duration:    time.Since(startTime),
+		},
+		nil
 }
 
 // UnstageFiles unstages the specified files, restoring them to their pre-staged state
@@ -926,8 +910,6 @@ func prepareCommitSigner(gitConfig *gitconfig.GitConfig, noSign bool) *gitconfig
 		Enabled:        false,
 	}
 
-	gitConfig.CommitGPGSign = true
-
 	// Check if signing should be disabled by flag (highest precedence)
 	if noSign || !gitConfig.CommitGPGSign || gitConfig.GPGFormat != "ssh" {
 		utils.Logger.Debug().Bool("noSign", noSign).Bool("commitGPGSign", gitConfig.CommitGPGSign).Str("gpgFormat", gitConfig.GPGFormat).Msg("signing disabled")
@@ -958,20 +940,40 @@ func prepareCommitSigner(gitConfig *gitconfig.GitConfig, noSign bool) *gitconfig
 
 // generateMetadata generates metadata string for large files/diffs
 func (r *gitRepositoryImpl) generateMetadata(filePath string, status string) string {
-	fullPath := filepath.Join(r.path, filePath)
+	fullPath, err := safeRepoPath(r.path, filePath)
+	if err != nil {
+		return fmt.Sprintf("file: %s\nsize: unknown\nlines: unknown\nchanges: %s", filePath, status)
+	}
 	info, err := os.Stat(fullPath)
 	if err != nil {
 		return fmt.Sprintf("file: %s\nsize: unknown\nlines: unknown\nchanges: %s", filePath, status)
 	}
 
-	// Count lines if it's a text file
 	lineCount := 0
-	content, err := os.ReadFile(fullPath)
+	truncated := false
+	file, err := os.Open(fullPath)
 	if err == nil {
-		lineCount = strings.Count(string(content), "\n") + 1
+		defer file.Close()
+		limited := io.LimitReader(file, maxMetadataReadBytes+1)
+		scanner := bufio.NewScanner(limited)
+		buf := make([]byte, 0, 64*1024)
+		scanner.Buffer(buf, 64*1024)
+		var readBytes int64
+		for scanner.Scan() {
+			lineCount++
+			readBytes += int64(len(scanner.Bytes()) + 1)
+			if readBytes > maxMetadataReadBytes {
+				truncated = true
+				break
+			}
+		}
 	}
 
-	return fmt.Sprintf("file: %s\nsize: %d bytes\nlines: %d\nchanges: %s", filePath, info.Size(), lineCount, status)
+	lines := fmt.Sprintf("%d", lineCount)
+	if truncated || info.Size() > maxMetadataReadBytes {
+		lines = fmt.Sprintf("%d+", lineCount)
+	}
+	return fmt.Sprintf("file: %s\nsize: %d bytes\nlines: %s\nchanges: %s", filePath, info.Size(), lines, status)
 }
 
 // applySizeLimit checks if diff exceeds 5000 characters and replaces with metadata if needed.
@@ -1008,4 +1010,80 @@ func (f *formattingService) format(message *model.CommitMessage) string {
 	}
 
 	return strings.Join(parts, "\n")
+}
+
+func resolveRepoRoot(gitBin, path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve repository path: %w", err)
+	}
+
+	cmd := exec.Command(gitBin, "-C", abs, "rev-parse", "--show-toplevel")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if strings.Contains(strings.ToLower(stderr.String()), "not a git repository") {
+			return "", utils.ErrNotGitRepository
+		}
+		return "", fmt.Errorf("failed to resolve git repository root: %w", err)
+	}
+
+	root := strings.TrimSpace(stdout.String())
+	if root == "" {
+		return "", utils.ErrNotGitRepository
+	}
+	return root, nil
+}
+
+func isRTKGitProxy(rtkPath string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, rtkPath, "git", "--version")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "git version")
+}
+
+func safeRepoPath(repoRoot, filePath string) (string, error) {
+	if filePath == "" {
+		return "", fmt.Errorf("empty file path")
+	}
+	if filepath.IsAbs(filePath) {
+		return "", fmt.Errorf("absolute paths are not allowed: %s", filePath)
+	}
+
+	cleaned := filepath.Clean(filePath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes repository: %s", filePath)
+	}
+
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve repository root: %w", err)
+	}
+	absFull, err := filepath.Abs(filepath.Join(absRoot, cleaned))
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve file path: %w", err)
+	}
+
+	rel, err := filepath.Rel(absRoot, absFull)
+	if err != nil {
+		return "", fmt.Errorf("failed to relativize path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes repository: %s", filePath)
+	}
+	return absFull, nil
+}
+
+func sanitizeGitIdentity(value string) string {
+	value = strings.ReplaceAll(value, "\n", " ")
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "<", "")
+	value = strings.ReplaceAll(value, ">", "")
+	return strings.TrimSpace(value)
 }

@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/golgoth31/gitcomm/internal/utils"
-	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v4"
 )
 
 // mustOpenAIError builds a minimal *openai.Error for unit tests.

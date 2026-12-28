@@ -11,10 +11,10 @@ import (
 	"github.com/golgoth31/gitcomm/internal/utils"
 	"github.com/golgoth31/gitcomm/pkg/ai/prompt"
 	"github.com/golgoth31/gitcomm/pkg/conventional"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/responses"
-	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/responses"
+	"github.com/openai/openai-go/v4/shared"
 )
 
 // OpenAIProvider implements AIProvider for OpenAI
@@ -31,11 +31,20 @@ func NewOpenAIProvider(config *model.AIProviderConfig) AIProvider {
 		utils.Logger.Debug().Msg("OpenAI API key not provided")
 	}
 
-	// Initialize OpenAI SDK v3 client
-	// NewClient doesn't return an error - it reads from environment or uses provided options
-	client := openai.NewClient(
+	timeout := providerTimeout(config.Timeout)
+	opts := []option.RequestOption{
 		option.WithAPIKey(config.APIKey),
-	)
+		option.WithHTTPClient(newAIHTTPClient(timeout)),
+		option.WithRequestTimeout(timeout),
+	}
+	if config.Endpoint != "" {
+		opts = append(opts, option.WithBaseURL(config.Endpoint))
+		if endpointUsesLoopbackHTTP(config.Endpoint) {
+			opts = append(opts, option.WithUnsafeAllowHTTP())
+		}
+	}
+
+	client := openai.NewClient(opts...)
 
 	return &OpenAIProvider{
 		config:    config,
@@ -50,8 +59,12 @@ func (p *OpenAIProvider) GenerateCommitMessage(ctx context.Context, repoState *m
 	if p.config.APIKey == "" {
 		return "", fmt.Errorf("%w: OpenAI API key not configured", utils.ErrAIProviderUnavailable)
 	}
+	if p.config.Endpoint != "" {
+		if err := validateProviderEndpoint(p.config.Endpoint); err != nil {
+			return "", err
+		}
+	}
 
-	// Generate unified system and user messages
 	systemMsg, err := p.generator.GenerateSystemMessage(p.validator)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate system message: %w", err)
@@ -62,14 +75,11 @@ func (p *OpenAIProvider) GenerateCommitMessage(ctx context.Context, repoState *m
 		return "", fmt.Errorf("failed to generate user message: %w", err)
 	}
 
-	// Prepare model
 	modelName := p.config.Model
 	if modelName == "" {
 		modelName = shared.ChatModelGPT4_1Nano
 	}
 
-	// Convert messages to Responses API input format
-	// Use EasyInputMessage for system and user messages
 	inputItems := []responses.ResponseInputItemUnionParam{
 		{
 			OfMessage: &responses.EasyInputMessageParam{
@@ -89,43 +99,38 @@ func (p *OpenAIProvider) GenerateCommitMessage(ctx context.Context, repoState *m
 		},
 	}
 
-	// Create Responses API request using SDK v3
 	req := responses.ResponseNewParams{
 		Model: shared.ResponsesModel(modelName),
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: inputItems,
 		},
-		Store: openai.Bool(false), // Stateless mode
+		Store: openai.Bool(false),
+	}
+	if p.config.MaxTokens > 0 {
+		req.MaxOutputTokens = openai.Int(int64(p.config.MaxTokens))
 	}
 
-	// Execute Responses API call with context (respects cancellation/timeout)
 	resp, err := p.client.Responses.New(ctx, req)
 	if err != nil {
-		// Map Responses API errors to existing error types
 		utils.Logger.Debug().Err(err).Msg("Error generating commit message")
 		return "", mapOpenAIError(err)
 	}
 
-	// Extract message content from Responses API response
-	// Use OutputText() method to extract text from Output array
 	content := resp.OutputText()
 	if content == "" {
 		return "", fmt.Errorf("%w: empty response from API", utils.ErrAIProviderUnavailable)
 	}
 
-	utils.Logger.Debug().Str("output", content).Msg("Responses API response received")
+	utils.Logger.Debug().Int("output_len", len(content)).Msg("Responses API response received")
 	return content, nil
 }
 
 // mapOpenAIError maps OpenAI SDK API errors to existing error types
 func mapOpenAIError(err error) error {
-	// Preserve context errors so callers can detect cancellation/deadline via errors.Is
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 
-	// Classify typed API errors by HTTP status code first (reliable and
-	// format-independent compared to string matching on the SDK message)
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {
@@ -138,7 +143,6 @@ func mapOpenAIError(err error) error {
 		}
 	}
 
-	// String matching as a fallback for non-typed transport errors (network, DNS, etc.)
 	errStr := strings.ToLower(err.Error())
 	if strings.Contains(errStr, "authentication") ||
 		strings.Contains(errStr, "401") ||
@@ -154,6 +158,5 @@ func mapOpenAIError(err error) error {
 		return fmt.Errorf("%w: timeout: %w", utils.ErrAIProviderUnavailable, err)
 	}
 
-	// Generic error mapping - preserve original error chain for debugging
 	return fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
 }

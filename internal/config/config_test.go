@@ -543,3 +543,53 @@ func TestEmptyStringValueHandling(t *testing.T) {
 		t.Fatalf("Expected %s, got %s", expected, result)
 	}
 }
+
+func TestLoadConfig_RejectsWorldReadableFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("ai:\n  default_provider: openai\n"), 0644); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	_, err := LoadConfig(configPath)
+	if err == nil {
+		t.Fatal("expected error for config file with 0644 permissions")
+	}
+	if !contains(err.Error(), "permissions") {
+		t.Fatalf("expected permissions error, got: %v", err)
+	}
+}
+
+func TestLoadConfig_InvalidYAMLFailsClosed(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("ai: [unterminated"), 0600); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	_, err := LoadConfig(configPath)
+	if err == nil {
+		t.Fatal("expected YAML parse error")
+	}
+}
+
+func TestLoadConfig_LoadsMaxTokens(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := "ai:\n  default_provider: openai\n  providers:\n    openai:\n      api_key: test\n      max_tokens: 123\n"
+	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+		t.Fatalf("Failed to write config: %v", err)
+	}
+
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		t.Fatalf("LoadConfig() error = %v", err)
+	}
+	provider, err := cfg.GetProviderConfig("openai")
+	if err != nil {
+		t.Fatalf("GetProviderConfig() error = %v", err)
+	}
+	if provider.MaxTokens != 123 {
+		t.Fatalf("MaxTokens = %d, want 123", provider.MaxTokens)
+	}
+}

@@ -68,8 +68,8 @@ func (e *FileConfigExtractor) Extract(repoPath string) *GitConfig {
 		CommitGPGSign: false,
 	}
 
-	// Try to read local config first
-	localConfigPath := filepath.Join(repoPath, ".git", "config")
+	// Try to read local config first (supports worktrees where .git is a file)
+	localConfigPath := localGitConfigPath(repoPath)
 	if err := e.readConfigFile(localConfigPath, config, true); err != nil {
 		utils.Logger.Debug().Err(err).Str("path", localConfigPath).Msg("Failed to read local git config, will try global config")
 	}
@@ -223,4 +223,27 @@ func (e *FileConfigExtractor) readConfigFileManual(path string, config *GitConfi
 	}
 
 	return nil
+}
+
+func localGitConfigPath(repoPath string) string {
+	gitPath := filepath.Join(repoPath, ".git")
+	info, err := os.Stat(gitPath)
+	if err != nil || info.IsDir() {
+		return filepath.Join(gitPath, "config")
+	}
+
+	data, err := os.ReadFile(gitPath)
+	if err != nil {
+		return filepath.Join(gitPath, "config")
+	}
+	line := strings.TrimSpace(string(data))
+	const prefix = "gitdir:"
+	if !strings.HasPrefix(strings.ToLower(line), prefix) {
+		return filepath.Join(gitPath, "config")
+	}
+	gitDir := strings.TrimSpace(line[len(prefix):])
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoPath, gitDir)
+	}
+	return filepath.Join(gitDir, "config")
 }

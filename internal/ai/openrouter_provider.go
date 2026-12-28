@@ -3,25 +3,18 @@ package ai
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"time"
 
 	"github.com/golgoth31/gitcomm/internal/model"
 	"github.com/golgoth31/gitcomm/internal/utils"
 	"github.com/golgoth31/gitcomm/pkg/ai/prompt"
 	"github.com/golgoth31/gitcomm/pkg/conventional"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 )
 
-// openRouterDefaultBaseURL is the default OpenRouter API base URL
 const openRouterDefaultBaseURL = "https://openrouter.ai/api/v1"
-
-// openRouterDefaultModel is the default OpenRouter model used when none is configured
 const openRouterDefaultModel = "openrouter/auto"
-
-// openRouterDefaultTimeout is the default request timeout used when none is configured
-const openRouterDefaultTimeout = 30 * time.Second
+const openRouterDefaultTimeout = defaultAITimeout
 
 // OpenRouterProvider implements AIProvider for OpenRouter
 type OpenRouterProvider struct {
@@ -31,7 +24,6 @@ type OpenRouterProvider struct {
 	validator conventional.MessageValidator
 }
 
-// Compile-time assertion that OpenRouterProvider implements the AIProvider interface
 var _ AIProvider = (*OpenRouterProvider)(nil)
 
 // NewOpenRouterProvider creates a new OpenRouter provider
@@ -49,21 +41,17 @@ func NewOpenRouterProvider(config *model.AIProviderConfig) AIProvider {
 		baseURL = openRouterDefaultBaseURL
 	}
 
-	// Honor configured timeout via a custom HTTP client; default to 30s when unset
-	// so the provider never relies on the SDK's default client (which has no timeout)
-	timeout := config.Timeout
-	if timeout <= 0 {
-		timeout = openRouterDefaultTimeout
-	}
-
+	timeout := providerTimeout(config.Timeout)
 	clientOptions := []option.RequestOption{
 		option.WithAPIKey(config.APIKey),
 		option.WithBaseURL(baseURL),
-		option.WithHTTPClient(&http.Client{Timeout: timeout}),
+		option.WithHTTPClient(newAIHTTPClient(timeout)),
+		option.WithRequestTimeout(timeout),
+	}
+	if endpointUsesLoopbackHTTP(baseURL) {
+		clientOptions = append(clientOptions, option.WithUnsafeAllowHTTP())
 	}
 
-	// Initialize OpenAI SDK client pointed at OpenRouter
-	// NewClient doesn't return an error - it reads from environment or uses provided options
 	client := openai.NewClient(clientOptions...)
 
 	return &OpenRouterProvider{
@@ -80,7 +68,14 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		return "", fmt.Errorf("%w: OpenRouter API key not configured", utils.ErrAIProviderUnavailable)
 	}
 
-	// Generate unified system and user messages
+	baseURL := p.config.Endpoint
+	if baseURL == "" {
+		baseURL = openRouterDefaultBaseURL
+	}
+	if err := validateProviderEndpoint(baseURL); err != nil {
+		return "", err
+	}
+
 	systemMsg, err := p.generator.GenerateSystemMessage(p.validator)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate system message: %w", err)
@@ -91,13 +86,11 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		return "", fmt.Errorf("failed to generate user message: %w", err)
 	}
 
-	// Prepare model
 	modelName := p.config.Model
 	if modelName == "" {
 		modelName = openRouterDefaultModel
 	}
 
-	// Convert messages to Chat Completions input format
 	inputItems := []openai.ChatCompletionMessageParamUnion{
 		{
 			OfSystem: &openai.ChatCompletionSystemMessageParam{
@@ -115,7 +108,6 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		},
 	}
 
-	// Create Chat Completions API request using SDK
 	req := openai.ChatCompletionNewParams{
 		Model:    openai.ChatModel(modelName),
 		Messages: inputItems,
@@ -125,34 +117,29 @@ func (p *OpenRouterProvider) GenerateCommitMessage(ctx context.Context, repoStat
 		req.MaxTokens = openai.Int(int64(p.config.MaxTokens))
 	}
 
-	// Execute Chat Completions API call with context (respects cancellation/timeout)
 	resp, err := p.client.Chat.Completions.New(ctx, req)
 	if err != nil {
-		utils.Logger.Warn().Err(err).Msg("Error generating commit message from OpenRouter")
+		utils.Logger.Debug().Err(err).Msg("Error generating commit message from OpenRouter")
 		return "", mapOpenAIError(err)
 	}
 
-	// Extract message content from Chat Completions response
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("%w: empty response from API (no choices)", utils.ErrAIProviderUnavailable)
 	}
 
 	choice := resp.Choices[0]
-
-	// Surface content-filter refusals instead of a generic empty-response error
 	if choice.Message.Refusal != "" {
 		return "", fmt.Errorf("%w: model refused to respond: %s", utils.ErrAIProviderUnavailable, choice.Message.Refusal)
 	}
 
 	content := choice.Message.Content
 	if content == "" {
-		// A length stop means MaxTokens cut the response off, not that it was empty
 		if choice.FinishReason == "length" {
 			return "", fmt.Errorf("%w: response truncated (increase max_tokens)", utils.ErrAIProviderUnavailable)
 		}
 		return "", fmt.Errorf("%w: empty response from API (finish_reason: %s)", utils.ErrAIProviderUnavailable, choice.FinishReason)
 	}
 
-	utils.Logger.Debug().Str("choice_content", content).Msg("Chat Completions response received")
+	utils.Logger.Debug().Int("choice_content_len", len(content)).Msg("Chat Completions response received")
 	return content, nil
 }

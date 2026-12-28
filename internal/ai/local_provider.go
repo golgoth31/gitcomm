@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"time"
 
 	"github.com/golgoth31/gitcomm/internal/model"
 	"github.com/golgoth31/gitcomm/internal/utils"
@@ -29,14 +27,9 @@ func NewLocalProvider(config *model.AIProviderConfig) AIProvider {
 		utils.Logger.Debug().Msg("Local provider endpoint not configured")
 	}
 
-	timeout := config.Timeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
-	}
-
 	return &LocalProvider{
 		config:    config,
-		client:    &http.Client{Timeout: timeout},
+		client:    newAIHTTPClient(config.Timeout),
 		generator: prompt.NewUnifiedPromptGenerator(),
 		validator: conventional.NewValidator(),
 	}
@@ -47,8 +40,10 @@ func (p *LocalProvider) GenerateCommitMessage(ctx context.Context, repoState *mo
 	if p.config.Endpoint == "" {
 		return "", fmt.Errorf("%w: local provider endpoint not configured", utils.ErrAIProviderUnavailable)
 	}
+	if err := validateProviderEndpoint(p.config.Endpoint); err != nil {
+		return "", err
+	}
 
-	// Generate unified system and user messages
 	systemMsg, err := p.generator.GenerateSystemMessage(p.validator)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate system message: %w", err)
@@ -59,20 +54,18 @@ func (p *LocalProvider) GenerateCommitMessage(ctx context.Context, repoState *mo
 		return "", fmt.Errorf("failed to generate user message: %w", err)
 	}
 
-	// Prepare request (OpenAI-compatible format for local models)
+	maxTokens := p.config.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = 500
+	}
+
 	requestBody := map[string]interface{}{
 		"model": p.config.Model,
 		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": systemMsg,
-			},
-			{
-				"role":    "user",
-				"content": userMsg,
-			},
+			{"role": "system", "content": systemMsg},
+			{"role": "user", "content": userMsg},
 		},
-		"max_tokens": p.config.MaxTokens,
+		"max_tokens": maxTokens,
 	}
 
 	jsonData, err := json.Marshal(requestBody)
@@ -80,8 +73,7 @@ func (p *LocalProvider) GenerateCommitMessage(ctx context.Context, repoState *mo
 		return "", fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	// Create request
-	req, err := http.NewRequestWithContext(ctx, "POST", p.config.Endpoint, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.config.Endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
@@ -91,19 +83,21 @@ func (p *LocalProvider) GenerateCommitMessage(ctx context.Context, repoState *mo
 		req.Header.Set("Authorization", "Bearer "+p.config.APIKey)
 	}
 
-	// Execute request
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", utils.ErrAIProviderUnavailable, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("%w: API returned status %d: %s", utils.ErrAIProviderUnavailable, resp.StatusCode, string(body))
+	body, err := readLimitedBody(resp.Body, maxAIResponseBytes)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to read API response: %v", utils.ErrAIProviderUnavailable, err)
 	}
 
-	// Parse response (OpenAI-compatible format)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: API returned status %d: %s", utils.ErrAIProviderUnavailable, resp.StatusCode, truncateForError(body))
+	}
+
 	var response struct {
 		Choices []struct {
 			Message struct {
@@ -112,7 +106,7 @@ func (p *LocalProvider) GenerateCommitMessage(ctx context.Context, repoState *mo
 		} `json:"choices"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+	if err := json.Unmarshal(body, &response); err != nil {
 		return "", fmt.Errorf("failed to decode response: %w", err)
 	}
 

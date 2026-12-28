@@ -86,8 +86,8 @@ func TestCreateCommit_UsesExtractedConfigForAuthor(t *testing.T) {
 		t.Fatalf("Failed to configure git user.email: %v", err)
 	}
 
-	// Create repository
-	repo, err := NewGitRepository(tmpDir, false, false)
+	// Create repository without signing so tests do not depend on the local SSH agent
+	repo, err := NewGitRepository(tmpDir, true, false)
 	if err != nil {
 		t.Fatalf("Failed to create repository: %v", err)
 	}
@@ -154,8 +154,8 @@ func TestCreateCommit_UsesDefaultsWhenConfigMissing(t *testing.T) {
 	// Set HOME to non-existent directory
 	os.Setenv("HOME", filepath.Join(t.TempDir(), "nonexistent"))
 
-	// Create repository
-	repo, err := NewGitRepository(tmpDir, false, false)
+	// Create repository without signing so tests do not depend on the local SSH agent
+	repo, err := NewGitRepository(tmpDir, true, false)
 	if err != nil {
 		t.Fatalf("Failed to create repository: %v", err)
 	}
