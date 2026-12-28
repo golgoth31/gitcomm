@@ -43,6 +43,7 @@ var (
 	sensitiveNamePair = regexp.MustCompile(`(?i)^[+\- ]?\s*(?:-\s+)?["']?(?:name|key)["']?\s*[:=]\s*["']?` + sensitiveName + `["']?,?\s*$`)
 	// valueOnNextLine matches a value that only opens a string, block, list or call.
 	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|(?:[!&]\S+\s+)*[|>][-+\d]*(?:\s+#.*)?|\\)?\s*$`)
+	hunkHeader      = regexp.MustCompile(`^@@+ [-+\d, ]*@@+ ?`)
 	diffPrefix      = regexp.MustCompile(`^[+\- ]`)
 	diffStructure   = regexp.MustCompile(`^(?:@@|diff )`)
 	sensitiveFlag   = regexp.MustCompile(`(?i)(--?[\w-]*(?:key|secret|token|passphrase|password|passwd|pwd)[\w-]*)\s+[^\s-]`)
@@ -97,9 +98,8 @@ func redactLines(lines []string) string {
 	var oldFile, newFile valueTracker
 	for i, line := range lines {
 		if diffStructure.MatchString(line) {
-			// Git repeats a nearby line of the file in hunk headers
-			oldFile, newFile = valueTracker{}, valueTracker{}
-			lines[i], _ = redactLine(line)
+			redacted, tracker := startHunk(line)
+			lines[i], oldFile, newFile = redacted, tracker, tracker
 			continue
 		}
 		// Without its prefix, a removed line is not mistaken for a command line flag
@@ -120,6 +120,20 @@ func redactLines(lines []string) string {
 		lines[i] = redacted
 	}
 	return strings.Join(lines, "\n")
+}
+
+// startHunk redacts a line of diff structure and returns the state that the hunk starts in.
+// Git ends a hunk header with the closest preceding line of the file that is not indented,
+// so the hunk may lie within a sensitive block that this line opens.
+func startHunk(line string) (string, valueTracker) {
+	var tracker valueTracker
+	header := hunkHeader.FindString(line)
+	heading, opens := redactLine(line[len(header):])
+	if header != "" {
+		tracker.next(" "+line[len(header):], opens)
+		tracker.first = false // lines may be missing in between
+	}
+	return header + heading, tracker
 }
 
 // valueTracker follows a sensitive value that continues on the next lines: up to the
@@ -156,6 +170,9 @@ func (t *valueTracker) next(line string, opens continuation) bool {
 				t.pair, t.indent = false, indent
 			}
 			t.first = opens.follows || pair // a nested key has a first line of its own
+			if t.first {
+				t.indent = min(t.indent, indent)
+			}
 			t.quote, t.block = continuationOf(content).quote, true
 			return true
 		}
