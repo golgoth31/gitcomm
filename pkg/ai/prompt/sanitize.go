@@ -97,7 +97,9 @@ func redactLines(lines []string) string {
 	var oldFile, newFile valueTracker
 	for i, line := range lines {
 		if diffStructure.MatchString(line) {
+			// Git repeats a nearby line of the file in hunk headers
 			oldFile, newFile = valueTracker{}, valueTracker{}
+			lines[i], _ = redactLine(line)
 			continue
 		}
 		// Without its prefix, a removed line is not mistaken for a command line flag
@@ -129,6 +131,7 @@ type valueTracker struct {
 	pair    bool   // the key is a name and value pair, whose value has an indentation of its own
 	indent  int    // indentation of the key
 	quote   string // closing quote of a multi-line string
+	block   bool   // the string is nested in a block, which goes on after the string
 }
 
 // next advances to line and reports whether the whole line belongs to a value.
@@ -139,23 +142,25 @@ func (t *valueTracker) next(line string, opens continuation) bool {
 		return t.inValue
 	}
 	indent := len(line) - len(content)
+	pair := sensitiveNamePair.MatchString(line)
 
 	if t.inValue {
 		if t.quote != "" {
-			t.inValue = !strings.Contains(content, t.quote)
+			if strings.Contains(content, t.quote) {
+				t.quote, t.inValue = "", t.block
+			}
 			return true
 		}
 		if t.first || indent > t.indent {
 			if t.pair {
 				t.pair, t.indent = false, indent
 			}
-			t.first = false
-			t.quote = continuationOf(content).quote
+			t.first = opens.follows || pair // a nested key has a first line of its own
+			t.quote, t.block = continuationOf(content).quote, true
 			return true
 		}
 	}
 
-	pair := sensitiveNamePair.MatchString(line)
 	*t = valueTracker{inValue: opens.follows || pair, first: true, pair: pair, indent: indent, quote: opens.quote}
 	return false
 }
