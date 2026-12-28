@@ -43,6 +43,7 @@ var (
 	sensitiveNamePair = regexp.MustCompile(`(?i)^[+\- ]?\s*(?:-\s+)?["']?(?:name|key)["']?\s*[:=]\s*["']?` + sensitiveName + `["']?,?\s*$`)
 	// valueOnNextLine matches a value that only opens a string, block, list or call.
 	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|(?:[!&]\S+\s+)*[|>][-+\d]*(?:\s+#.*)?|\\)?\s*$`)
+	diffPrefix      = regexp.MustCompile(`^[+\- ]`)
 	diffStructure   = regexp.MustCompile(`^(?:@@|diff )`)
 	sensitiveFlag   = regexp.MustCompile(`(?i)(--?[\w-]*(?:key|secret|token|passphrase|password|passwd|pwd)[\w-]*)\s+[^\s-]`)
 
@@ -89,51 +90,74 @@ func RedactSecrets(text string) string {
 	return redactLines(strings.Split(text, "\n"))
 }
 
-// redactLines redacts line by line, and follows a sensitive key whose value continues on
-// the next lines: up to the closing quote of a multi-line string, otherwise for as long as
-// lines are indented deeper than the key.
+// redactLines redacts line by line, and follows sensitive values over several lines.
+// A diff interleaves two versions of a file, so each version is followed on its own:
+// removed lines belong to the old one, added lines to the new one, other lines to both.
 func redactLines(lines []string) string {
-	var (
-		inValue   bool   // the previous line belongs to a sensitive value
-		first     bool   // the current line is the first one after the key
-		single    bool   // the value takes one line only
-		keyIndent int    // indentation of the key
-		quote     string // closing quote of a multi-line string
-	)
+	var oldFile, newFile valueTracker
 	for i, line := range lines {
-		content := strings.TrimLeft(line, "+- \t")
-		indent := len(line) - len(content)
-		redacted, next := redactLine(line)
-		isPair := sensitiveNamePair.MatchString(line)
-		if inValue && diffStructure.MatchString(line) {
-			inValue = false
+		if diffStructure.MatchString(line) {
+			oldFile, newFile = valueTracker{}, valueTracker{}
+			continue
+		}
+		// Without its prefix, a removed line is not mistaken for a command line flag
+		prefix := diffPrefix.FindString(line)
+		redacted, next := redactLine(line[len(prefix):])
+		redacted = prefix + redacted
+		inValue := false
+		if !strings.HasPrefix(line, "+") {
+			inValue = oldFile.next(line, next)
+		}
+		if !strings.HasPrefix(line, "-") {
+			inValue = newFile.next(line, next) || inValue
 		}
 
-		// A changed line and its replacement may both open a value, so this comes first
-		if next.follows || isPair {
-			lines[i] = redacted
-			if inValue && !single { // stay in the enclosing block
-				isPair, indent = false, min(indent, keyIndent)
-			}
-			inValue, first, single, keyIndent, quote = true, true, isPair, indent, next.quote
-			continue
+		if content := strings.TrimLeft(line, "+- \t"); inValue && !valueEmpty.MatchString(content) {
+			redacted = line[:len(line)-len(content)] + redactedSecret
 		}
-		if !inValue || content == "" {
-			lines[i] = redacted
-			continue
-		}
-
-		closes := quote != "" && strings.Contains(content, quote)
-		if quote == "" && !first && (single || indent <= keyIndent) {
-			lines[i], inValue = redacted, false
-			continue
-		}
-		if !valueEmpty.MatchString(content) {
-			lines[i] = line[:indent] + redactedSecret
-		}
-		inValue, first = !closes, false
+		lines[i] = redacted
 	}
 	return strings.Join(lines, "\n")
+}
+
+// valueTracker follows a sensitive value that continues on the next lines: up to the
+// closing quote of a multi-line string, otherwise for as long as lines are indented
+// deeper than the key.
+type valueTracker struct {
+	inValue bool
+	first   bool   // no line has followed the key yet; the first one always belongs to the value
+	pair    bool   // the key is a name and value pair, whose value has an indentation of its own
+	indent  int    // indentation of the key
+	quote   string // closing quote of a multi-line string
+}
+
+// next advances to line and reports whether the whole line belongs to a value.
+// opens is the continuation that a sensitive key on this line announces.
+func (t *valueTracker) next(line string, opens continuation) bool {
+	content := strings.TrimLeft(line, "+- \t")
+	if content == "" {
+		return t.inValue
+	}
+	indent := len(line) - len(content)
+
+	if t.inValue {
+		if t.quote != "" {
+			t.inValue = !strings.Contains(content, t.quote)
+			return true
+		}
+		if t.first || indent > t.indent {
+			if t.pair {
+				t.pair, t.indent = false, indent
+			}
+			t.first = false
+			t.quote = continuationOf(content).quote
+			return true
+		}
+	}
+
+	pair := sensitiveNamePair.MatchString(line)
+	*t = valueTracker{inValue: opens.follows || pair, first: true, pair: pair, indent: indent, quote: opens.quote}
+	return false
 }
 
 // continuation describes how the value of a sensitive key goes on in the next line.
