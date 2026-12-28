@@ -1,5 +1,9 @@
 # GitComm Configuration Example
-# Copy this file to ~/.gitcomm/config.yaml and fill in your API keys
+# gitcomm refuses a config file that group or others can access, so copy it with:
+#   install -m 600 configs/config.yaml.example ~/.gitcomm/config.yaml
+#
+# Uncomment the providers you use. Every ${VAR} outside a comment must be set.
+# Custom endpoints must use HTTPS; plain HTTP is accepted only for loopback addresses.
 
 ai:
   default_provider: openai  # openai, anthropic, mistral, openrouter, or local
@@ -8,21 +12,21 @@ ai:
       api_key: ${OPENAI_API_KEY}  # Use environment variable
       model: gpt-4.1-nano         # Optional, default: gpt-4.1-nano
       timeout: 30s                # Optional, default: 30s
-    anthropic:
-      api_key: ${ANTHROPIC_API_KEY}  # Use environment variable
-      model: claude-3-opus           # Optional, default: claude-3-opus
-      timeout: 30s                   # Optional, default: 30s
-    mistral:
-      api_key: ${MISTRAL_API_KEY}  # Use environment variable
-      model: mistral-large-latest   # Optional, default: mistral-large-latest
-      timeout: 30s                  # Optional, default: 30s
-    openrouter:
-      api_key: ${OPENROUTER_API_KEY}  # Use environment variable
-      model: openrouter/auto           # Optional, default: openrouter/auto
-      endpoint: https://openrouter.ai/api/v1  # Optional, default: https://openrouter.ai/api/v1
-      timeout: 30s                    # Optional, default: 30s
-      max_tokens: 1024                # Optional; omit for server default (unlike anthropic/mistral, 0 is not treated as 500)
-    local:
-      endpoint: http://localhost:8080/v1/chat/completions  # Required for local models
-      api_key: ""                    # Optional
-      timeout: 30s                   # Optional, default: 30s
+    # anthropic:
+    #   api_key: ${ANTHROPIC_API_KEY}  # Use environment variable
+    #   model: claude-3-opus-20240229  # Optional, default: claude-3-opus-20240229
+    #   timeout: 30s                   # Optional, default: 30s
+    # mistral:
+    #   api_key: ${MISTRAL_API_KEY}  # Use environment variable
+    #   model: mistral-large-latest   # Optional, default: mistral-large-latest
+    #   timeout: 30s                  # Optional, default: 30s
+    # openrouter:
+    #   api_key: ${OPENROUTER_API_KEY}  # Use environment variable
+    #   model: openrouter/auto           # Optional, default: openrouter/auto
+    #   endpoint: https://openrouter.ai/api/v1  # Optional, default: https://openrouter.ai/api/v1
+    #   timeout: 30s                    # Optional, default: 30s
+    #   max_tokens: 1024                # Optional; omit for server default (unlike anthropic/mistral, 0 is not treated as 500)
+    # local:
+    #   endpoint: http://localhost:8080/v1/chat/completions  # Required for local models
+    #   api_key: ""                    # Optional
+    #   timeout: 30s                   # Optional, default: 30s

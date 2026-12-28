@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,9 +13,14 @@ import (
 	"github.com/golgoth31/gitcomm/internal/model"
 	"github.com/golgoth31/gitcomm/internal/utils"
 	"github.com/spf13/viper"
+	"go.yaml.in/yaml/v3"
 )
 
-var placeholderRegex = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+var (
+	placeholderRegex = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+	// placeholderLikeRegex also matches malformed placeholders so they can be rejected
+	placeholderLikeRegex = regexp.MustCompile(`\$\{[^}]*\}?`)
+)
 
 // Config represents the application configuration
 type Config struct {
@@ -78,12 +84,11 @@ func LoadConfig(configPath string) (*Config, error) {
 			return nil, fmt.Errorf("failed to read config file: %w", err)
 		}
 	} else if len(strings.TrimSpace(string(content))) > 0 {
-		substituted, err := substitutePlaceholdersInContent(string(content))
+		values, err := parseConfig(content)
 		if err != nil {
 			return nil, err
 		}
-
-		if err := v.ReadConfig(strings.NewReader(substituted)); err != nil {
+		if err := v.MergeConfigMap(values); err != nil {
 			return nil, fmt.Errorf("failed to parse config file: %w", err)
 		}
 	}
@@ -97,19 +102,26 @@ func LoadConfig(configPath string) (*Config, error) {
 
 	providers := v.GetStringMap("ai.providers")
 	for name := range providers {
+		maxTokens, err := parseMaxTokens(v.GetString(fmt.Sprintf("ai.providers.%s.max_tokens", name)))
+		if err != nil {
+			return nil, fmt.Errorf("invalid max_tokens for provider %s: %w", name, err)
+		}
 		providerConfig := model.AIProviderConfig{
 			Name:      name,
 			APIKey:    v.GetString(fmt.Sprintf("ai.providers.%s.api_key", name)),
 			Model:     v.GetString(fmt.Sprintf("ai.providers.%s.model", name)),
 			Endpoint:  v.GetString(fmt.Sprintf("ai.providers.%s.endpoint", name)),
 			Timeout:   30 * time.Second,
-			MaxTokens: v.GetInt(fmt.Sprintf("ai.providers.%s.max_tokens", name)),
+			MaxTokens: maxTokens,
 		}
 
 		if timeoutStr := v.GetString(fmt.Sprintf("ai.providers.%s.timeout", name)); timeoutStr != "" {
 			timeout, err := time.ParseDuration(timeoutStr)
 			if err != nil {
 				return nil, fmt.Errorf("invalid timeout for provider %s: %w", name, err)
+			}
+			if timeout <= 0 {
+				return nil, fmt.Errorf("invalid timeout for provider %s: %s is not positive", name, timeoutStr)
 			}
 			providerConfig.Timeout = timeout
 		}
@@ -120,6 +132,23 @@ func LoadConfig(configPath string) (*Config, error) {
 	return config, nil
 }
 
+// parseMaxTokens returns 0, meaning the provider default, when value is empty.
+func parseMaxTokens(value string) (int, error) {
+	if value == "" {
+		return 0, nil
+	}
+	maxTokens, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not an integer", value)
+	}
+	if maxTokens < 0 {
+		return 0, fmt.Errorf("%d is negative", maxTokens)
+	}
+	return maxTokens, nil
+}
+
+// ensurePrivateConfigPermissions returns an error if group or others can access the
+// config file. It never changes the permissions itself.
 func ensurePrivateConfigPermissions(configPath string) error {
 	info, err := os.Stat(configPath)
 	if err != nil {
@@ -130,7 +159,7 @@ func ensurePrivateConfigPermissions(configPath string) error {
 	}
 	perm := info.Mode().Perm()
 	if perm&0077 != 0 {
-		return fmt.Errorf("config file %s permissions %o are too open; expected 0600", configPath, perm)
+		return fmt.Errorf("config file %s permissions %o are too open; run: chmod 600 %q", configPath, perm, configPath)
 	}
 	return nil
 }
@@ -152,135 +181,58 @@ func (c *Config) GetProviderConfig(name string) (*model.AIProviderConfig, error)
 	return &provider, nil
 }
 
-func findPlaceholders(content string) []string {
-	matches := placeholderRegex.FindAllStringSubmatch(content, -1)
-	var vars []string
-	for _, match := range matches {
-		if len(match) > 1 {
-			vars = append(vars, match[1])
-		}
-	}
-	return vars
-}
-
-func validatePlaceholderSyntax(content string) error {
-	if strings.Contains(content, "${${") {
-		return fmt.Errorf("nested placeholders not allowed")
+// parseConfig parses the YAML content, then substitutes environment variables in its
+// scalar values. Substituting after parsing means a value can never alter the YAML
+// structure, and placeholders in comments are ignored.
+func parseConfig(content []byte) (map[string]any, error) {
+	var document yaml.Node
+	if err := yaml.Unmarshal(content, &document); err != nil {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
-	lines := strings.Split(content, "\n")
-	for i, line := range lines {
-		if strings.Contains(line, "${") {
-			if strings.Contains(line, "${") && !strings.Contains(line, "}") {
-				if i+1 < len(lines) && strings.Contains(lines[i+1], "}") {
-					return fmt.Errorf("multiline placeholders not allowed")
-				}
-			}
-		}
-	}
-
-	matches := placeholderRegex.FindAllStringSubmatch(content, -1)
-	for _, match := range matches {
-		if len(match) > 0 {
-			placeholder := match[0]
-			varName := match[1]
-			for _, r := range varName {
-				if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
-					return fmt.Errorf("invalid placeholder syntax: %s (invalid character in variable name)", placeholder)
-				}
-			}
-			if strings.Contains(placeholder, " ") {
-				return fmt.Errorf("invalid placeholder syntax: %s (spaces not allowed)", placeholder)
-			}
-		}
-	}
-
-	return nil
-}
-
-func extractEnvVarNames(content string) []string {
-	return findPlaceholders(content)
-}
-
-func validateEnvVarsExist(varNames []string) error {
 	var missing []string
-	for _, v := range varNames {
-		if _, exists := os.LookupEnv(v); !exists {
-			missing = append(missing, v)
-		}
+	if err := substitutePlaceholders(&document, &missing); err != nil {
+		return nil, err
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("missing environment variables: %s", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("missing environment variables: %s", strings.Join(missing, ", "))
 	}
-	return nil
-}
 
-func yamlQuote(value string) string {
-	return strconv.Quote(value)
-}
-
-func substitutePlaceholders(content string, varNames []string) string {
-	result := content
-	for _, v := range varNames {
-		placeholder := fmt.Sprintf("${%s}", v)
-		value := os.Getenv(v)
-		quoted := yamlQuote(value)
-		result = strings.ReplaceAll(result, `"`+placeholder+`"`, quoted)
-		result = strings.ReplaceAll(result, `'`+placeholder+`'`, quoted)
-		result = strings.ReplaceAll(result, placeholder, quoted)
+	values := map[string]any{}
+	if document.IsZero() { // only comments
+		return values, nil
 	}
-	return result
+	if err := document.Decode(&values); err != nil {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	return values, nil
 }
 
-func processContentWithComments(content string, processFunc func(string) (string, error)) (string, error) {
-	lines := strings.Split(content, "\n")
-	var processedLines []string
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
-			processedLines = append(processedLines, line)
-		} else {
-			processed, err := processFunc(line)
-			if err != nil {
-				return "", err
-			}
-			processedLines = append(processedLines, processed)
+// substitutePlaceholders replaces ${NAME} in every scalar below node and collects
+// the names that are not set in the environment.
+func substitutePlaceholders(node *yaml.Node, missing *[]string) error {
+	for _, child := range node.Content {
+		if err := substitutePlaceholders(child, missing); err != nil {
+			return err
 		}
 	}
-
-	return strings.Join(processedLines, "\n"), nil
-}
-
-func substitutePlaceholdersInContent(content string) (string, error) {
-	if err := validatePlaceholderSyntax(content); err != nil {
-		return "", fmt.Errorf("invalid placeholder syntax: %w", err)
+	if node.Kind != yaml.ScalarNode || !strings.Contains(node.Value, "${") {
+		return nil
 	}
 
-	varNames := findPlaceholders(content)
-	if len(varNames) == 0 {
-		return content, nil
-	}
-
-	uniqueVars := make(map[string]bool)
-	var deduplicated []string
-	for _, v := range varNames {
-		if !uniqueVars[v] {
-			uniqueVars[v] = true
-			deduplicated = append(deduplicated, v)
+	for _, placeholder := range placeholderLikeRegex.FindAllString(node.Value, -1) {
+		if placeholderRegex.FindString(placeholder) != placeholder {
+			return fmt.Errorf("invalid placeholder syntax %q on line %d: expected ${ENV_VAR_NAME}", placeholder, node.Line)
 		}
 	}
-
-	if err := validateEnvVarsExist(deduplicated); err != nil {
-		return "", err
-	}
-
-	result, err := processContentWithComments(content, func(line string) (string, error) {
-		return substitutePlaceholders(line, deduplicated), nil
+	node.Value = placeholderRegex.ReplaceAllStringFunc(node.Value, func(placeholder string) string {
+		name := placeholderRegex.FindStringSubmatch(placeholder)[1]
+		value, exists := os.LookupEnv(name)
+		if !exists && !slices.Contains(*missing, name) {
+			*missing = append(*missing, name)
+		}
+		return value
 	})
-	if err != nil {
-		return "", err
-	}
-
-	return result, nil
+	node.Tag = "!!str" // keep values such as "true" or "0123" as strings
+	return nil
 }

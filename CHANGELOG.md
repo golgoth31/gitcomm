@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- Configuration errors are fatal: invalid YAML, placeholders, `timeout` or `max_tokens`, and a config file that group or others can access (fix with `chmod 600`)
+- Custom AI endpoints must use HTTPS, except for loopback addresses. `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` are ignored; set `endpoint` instead
+- Commits are signed only when `commit.gpgsign` is true. GitComm prints a notice when an SSH signing key is configured but the setting is unset
+- A signing failure aborts the commit instead of creating an unsigned one
+- Cancelling with Ctrl+C or SIGTERM exits with code 130
+
+### Security
+- Secret redaction covers JSON, bearer and basic headers, quoted values with spaces, prefixed names such as `AWS_SECRET_ACCESS_KEY`, URL credentials, truncated private keys and more token formats
+- File paths are redacted, and paths and diffs are fenced in markers that repository content cannot forge
+- AI requests are never redirected to another host or from HTTPS to HTTP, for every provider
+
+### Fixed
+- Ctrl+C and SIGTERM exit during an AI request and at every prompt, instead of continuing with manual input or a default answer
+- Cancelling restores the exact staging state, including partially staged files, renames and intent-to-add files, and reports a failed restore
+- Accepting a regenerated AI message no longer asks for a second commit
+- Placeholders inside a longer value, such as `https://${HOST}/v1`, and unset variables in comments work again
+- Files added with `git add -N` and type changes (such as file to symlink) are staged
+- Files with special characters in their name have their diff sent to the AI provider
+- AI responses cut off by `max_tokens` are rejected instead of being offered as complete
+- Declining the long body warning returns to the editor instead of discarding the body
+- Errors from git at startup and while staging include git's own message
+
 ### Added
 - **Explicit Commit Error Messages**: Git operation failures now display explicit error details instead of generic messages
   - `ErrGitCommandFailed` now shows git stderr when available, or a generic hint when stderr is empty

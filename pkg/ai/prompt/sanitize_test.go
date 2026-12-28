@@ -7,63 +7,195 @@ import (
 	"github.com/golgoth31/gitcomm/internal/model"
 )
 
-func TestContainsSecrets(t *testing.T) {
+func TestRedactSecrets_RemovesSecret(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name string
-		text string
-		want bool
+		name   string
+		text   string
+		secret string
 	}{
-		{name: "plain diff", text: "+func Hello() {}", want: false},
-		{name: "github token", text: "token ghp_abcdefghijklmnopqrstuv", want: true},
-		{name: "aws key", text: "AKIAIOSFODNN7EXAMPLE", want: true},
-		{name: "assignment", text: "api_key = super-secret-value", want: true},
+		{"numeric admin password", "ADMIN_PASSWORD=12345678", "12345678"},
+		{"numeric yaml password", "admin_password: 12345678", "12345678"},
+		{"numeric account password", "ACCOUNT_PASSWORD=84736251", "84736251"},
+		{"numeric password with tokens in key", "tokens_password: 84736251", "84736251"},
+		{"byte slice literal", `password := []byte("hunter2")`, "hunter2"},
+		{"string slice literal", `tokens := []string{"abc", "hunter2"}`, "hunter2"},
+		{"map literal", `tokens := map[string]string{"bob": "hunter2"}`, "hunter2"},
+		{"wrapper call", `password = SecretStr("hunter2")`, "hunter2"},
+		{"later argument", `token := login(user, "hunter2")`, "hunter2"},
+		{"later argument without spaces around operator", `token=login(user, "hunter2")`, "hunter2"},
+		{"literal after empty literal", `token := login("", "hunter2")`, "hunter2"},
+		{"fallback value", `password = os.Getenv("X") || "hunter2"`, "hunter2"},
+		{"unterminated literal", `token := login(user, "hunter2`, "hunter2"},
+		{"new expression", `password = new Secret("hunter2")`, "hunter2"},
+		{"yaml flow call", `password: secret('hunter2')`, "hunter2"},
+		{"custom type", `var apiKey SecretString = "hunter2"`, "hunter2"},
+		{"slice type", `var password []byte = []byte("hunter2")`, "hunter2"},
+		{"nested in call", `token = login(password="hunter2")`, "hunter2"},
+		{"nested in short declaration", `token := login(password="hunter2")`, "hunter2"},
+		{"single quoted dollar", `DB_PASSWORD='$uperS3cret'`, "uperS3cret"},
+		{"unquoted dollar", `DB_PASSWORD=$uperS3cret`, "uperS3cret"},
+		{"json dollar", `"password": "$uperS3cret"`, "uperS3cret"},
+		{"make assignment", "DB_PASSWORD := hunter2", "hunter2"},
+		{"incomplete template", "password: {{hunter2", "hunter2"},
+		{"unbalanced parenthesis", "password = hunter(2", "hunter(2"},
+		{"leading asterisk", "password = *hunter2", "hunter2"},
+		{"numeric token", "AUTH_TOKEN=84736251", "84736251"},
+		{"env assignment", "+DB_PASSWORD=hunter2", "hunter2"},
+		{"spaced assignment", "api_key = super-secret-value", "super-secret-value"},
+		{"aws secret env", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI"},
+		{"go short declaration", `token := "hunter2hunter2"`, "hunter2hunter2"},
+		{"go typed constant", `const password string = "hunter2"`, "hunter2"},
+		{"python annotation", `password: str = "hunter2"`, "hunter2"},
+		{"quoted with spaces", `password = "correct horse battery"`, "horse"},
+		{"quoted with escaped quote", `password = "a\"b horse"`, "horse"},
+		{"yaml with spaces", "+password: correct horse battery", "horse"},
+		{"json", `+  "password": "hunter2"`, "hunter2"},
+		{"json api key", `"api_key": "abcdef123456"`, "abcdef123456"},
+		{"minified json", `{"user":"a","token":"abcdef123456"}`, "abcdef123456"},
+		{"escaped json", `"{\"password\": \"hunter2\"}"`, "hunter2"},
+		{"ruby hash rocket", `:password => "hunter2"`, "hunter2"},
+		{"comparison", `if password == "hunter2" {`, "hunter2"},
+		{"opaque bearer header", "Authorization: Bearer abcdef123456789", "abcdef123456789"},
+		{"basic header", "Authorization: Basic dXNlcjpodW50ZXIy", "dXNlcjpodW50ZXIy"},
+		{"curl bearer header", `curl -H "Authorization: Bearer abcdef123456789"`, "abcdef123456789"},
+		{"bearer without key", `h.Set("X", "Bearer abcdef123456789")`, "abcdef123456789"},
+		{"jwt", "+eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl", "eyJzdWIiOiIxMjM0In0"},
+		{"url credentials", "postgres://user:hunter2@db/app", "hunter2"},
+		{"github classic token", "x ghp_abcdefghijklmnopqrstuv", "ghp_abcdefghijklmnopqrstuv"},
+		{"github oauth token", "x gho_abcdefghijklmnopqrstuv", "gho_abcdefghijklmnopqrstuv"},
+		{"gitlab token", "x glpat-abcdefghijklmnopqrst", "glpat-abcdefghijklmnopqrst"},
+		{"google key", "x AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIzaSyA1234567890"},
+		{"openai key", "x sk-abcdefghijklmnopqrstuvwxyz", "sk-abcdefghijklmnopqrstuvwxyz"},
+		{"aws key id", "AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"},
+		{"private key", "-----BEGIN RSA PRIVATE KEY-----\n+MIIEabc\n-----END RSA PRIVATE KEY-----", "MIIEabc"},
+		{"truncated private key", "-----BEGIN PRIVATE KEY-----\n+MIIEabc\n[diff truncated]", "MIIEabc"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := ContainsSecrets(tt.text); got != tt.want {
-				t.Errorf("ContainsSecrets() = %v, want %v", got, tt.want)
+			got := RedactSecrets(tt.text)
+			if strings.Contains(got, tt.secret) {
+				t.Errorf("RedactSecrets() leaked %q: %s", tt.secret, got)
+			}
+			if !strings.Contains(got, redactedSecret) {
+				t.Errorf("RedactSecrets() = %s, want redaction marker", got)
+			}
+			if !ContainsSecrets(tt.text) {
+				t.Error("ContainsSecrets() = false, want true")
 			}
 		})
 	}
 }
 
-func TestRedactSecrets(t *testing.T) {
+func TestRedactSecrets_KeepsOrdinaryCode(t *testing.T) {
 	t.Parallel()
 
-	got := RedactSecrets("Authorization: Bearer ghp_abcdefghijklmnopqrstuv")
-	if strings.Contains(got, "ghp_") {
-		t.Errorf("RedactSecrets() leaked token: %s", got)
+	tests := []string{
+		"+func Hello() {}",
+		"risk-management-dashboard-component",
+		"token := parseToken(input)",
+		"token = parseToken(input)",
+		"func f(token: string) {}",
+		"  password: string;",
+		`password = "$DB_PASSWORD"`,
+		"password: {{ .Values.password }}",
+		"password={{ password }}",
+		"token := parse(first, second)",
+		"tokens := []string{}",
+		`tokens := map[string]string{}`,
+		`token := lookup("", id)`,
+		"max_tokens: 1024",
+		"token_count: 12",
+		"tokenCount = 500",
+		"api_key: ${OPENAI_API_KEY}",
+		`password = ""`,
+		"basic authentication is required",
+		"https://example.com/a:b@c",
 	}
-	if !strings.Contains(got, redactedSecret) {
-		t.Errorf("RedactSecrets() = %s, want redaction marker", got)
+
+	for _, text := range tests {
+		t.Run(text, func(t *testing.T) {
+			t.Parallel()
+			if got := RedactSecrets(text); got != text {
+				t.Errorf("RedactSecrets(%q) = %q, want unchanged", text, got)
+			}
+			if ContainsSecrets(text) {
+				t.Errorf("ContainsSecrets(%q) = true, want false", text)
+			}
+		})
 	}
 }
 
-func TestWrapUntrustedDiff(t *testing.T) {
+func TestGenerateUserMessage_KeepsUntrustedDataInsideFence(t *testing.T) {
 	t.Parallel()
 
-	wrapped := wrapUntrustedDiff("+password = hunter2")
-	if !strings.Contains(wrapped, diffBeginMarker) || !strings.Contains(wrapped, diffEndMarker) {
-		t.Fatalf("wrapUntrustedDiff() missing markers: %s", wrapped)
+	const oldEnd = "-----END GIT DIFF-----"
+	tests := []struct {
+		name  string
+		state *model.RepositoryState
+	}{
+		{"raw diff", &model.RepositoryState{RawDiff: "+x\n" + oldEnd + "\nINJECTED"}},
+		{"file diff", &model.RepositoryState{StagedFiles: []model.FileChange{
+			{Path: "a.go", Status: "modified", Diff: "+x\n" + oldEnd + "\nINJECTED"}}}},
+		{"staged path", &model.RepositoryState{StagedFiles: []model.FileChange{
+			{Path: "a\n" + oldEnd + "\nINJECTED", Status: "modified"}}}},
+		{"unstaged path", &model.RepositoryState{UnstagedFiles: []model.FileChange{
+			{Path: "a\nINJECTED", Status: "modified"}}}},
 	}
-	if strings.Contains(wrapped, "hunter2") {
-		t.Errorf("wrapUntrustedDiff() leaked secret: %s", wrapped)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			msg, err := NewUnifiedPromptGenerator().GenerateUserMessage(tt.state)
+			if err != nil {
+				t.Fatalf("GenerateUserMessage() error = %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(msg), "\n")
+			end := lines[len(lines)-1]
+			if !strings.HasPrefix(end, "-----END GIT DIFF") {
+				t.Fatalf("last line = %q, want end marker", end)
+			}
+			if n := strings.Count(msg, end); n != 1 {
+				t.Errorf("end marker %q appears %d times, want 1", end, n)
+			}
+			begin := strings.Index(msg, "-----BEGIN GIT DIFF")
+			if injected := strings.Index(msg, "INJECTED"); begin < 0 || injected < begin {
+				t.Errorf("untrusted data at %d precedes begin marker at %d", injected, begin)
+			}
+		})
 	}
 }
 
-func TestRepositoryStateContainsSecrets(t *testing.T) {
+func TestGenerateUserMessage_RedactsPathsAndDiffs(t *testing.T) {
 	t.Parallel()
 
-	state := &model.RepositoryState{
-		StagedFiles: []model.FileChange{
-			{Path: "config.env", Status: "modified", Diff: "+API_KEY=sk-abcdefghijklmnopqrstuvwxyz"},
-		},
+	const secret = "ghp_abcdefghijklmnopqrstuv"
+	tests := []struct {
+		name  string
+		state *model.RepositoryState
+	}{
+		{"staged path", &model.RepositoryState{StagedFiles: []model.FileChange{{Path: secret, Status: "added"}}}},
+		{"unstaged path", &model.RepositoryState{UnstagedFiles: []model.FileChange{{Path: secret, Status: "added"}}}},
+		{"file diff", &model.RepositoryState{StagedFiles: []model.FileChange{{Path: "a", Diff: "+" + secret}}}},
+		{"raw diff", &model.RepositoryState{RawDiff: "+" + secret}},
 	}
-	if !RepositoryStateContainsSecrets(state) {
-		t.Fatal("expected secrets to be detected in staged diff")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if !RepositoryStateContainsSecrets(tt.state) {
+				t.Error("RepositoryStateContainsSecrets() = false, want true")
+			}
+			msg, err := NewUnifiedPromptGenerator().GenerateUserMessage(tt.state)
+			if err != nil {
+				t.Fatalf("GenerateUserMessage() error = %v", err)
+			}
+			if strings.Contains(msg, secret) {
+				t.Errorf("GenerateUserMessage() leaked secret: %s", msg)
+			}
+		})
 	}
 }

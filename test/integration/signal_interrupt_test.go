@@ -78,9 +78,12 @@ func TestSignalInterruptDuringStaging(t *testing.T) {
 		t.Fatalf("Failed to capture pre-staging state: %v", err)
 	}
 
-	// Pre-state should be empty (file is modified but not staged)
-	if !preState.IsEmpty() {
-		t.Logf("Pre-state has staged files: %v", preState.StagedFiles)
+	stagedFiles := func() string {
+		out, err := exec.Command("git", "-C", tmpDir, "diff", "--cached", "--name-only").Output()
+		if err != nil {
+			t.Fatalf("Failed to list staged files: %v", err)
+		}
+		return string(out)
 	}
 
 	// Stage modified files
@@ -94,39 +97,22 @@ func TestSignalInterruptDuringStaging(t *testing.T) {
 	}
 
 	// Verify file is staged
-	currentState, err := repo.CaptureStagingState(ctx)
-	if err != nil {
-		t.Fatalf("Failed to capture current state: %v", err)
+	if got := stagedFiles(); got != "test.txt\n" {
+		t.Errorf("Staged files = %q, want test.txt", got)
 	}
-
-	if !currentState.Contains("test.txt") {
-		t.Error("File should be staged after StageModifiedFiles")
+	fingerprint, err := repo.StagingFingerprint(ctx)
+	if err != nil {
+		t.Fatalf("Failed to fingerprint staged content: %v", err)
 	}
 
 	// Simulate interruption by restoring state
-	// Note: UnstageFiles implementation uses worktree.Remove which may need refinement
-	// This test verifies the API structure - actual unstaging may require git reset
-	if err := repo.UnstageFiles(ctx, []string{"test.txt"}); err != nil {
-		t.Logf("UnstageFiles returned error (implementation may need git reset): %v", err)
+	if err := repo.RestoreStagingState(ctx, preState, fingerprint); err != nil {
+		t.Fatalf("Failed to restore staging state: %v", err)
+	}
+	if got := stagedFiles(); got != "" {
+		t.Errorf("Staged files after restoration = %q, want none", got)
 	}
 
-	// Verify state capture works
-	restoredState, err := repo.CaptureStagingState(ctx)
-	if err != nil {
-		t.Fatalf("Failed to capture restored state: %v", err)
-	}
-
-	// Verify restoration worked
-	if restoredState.Contains("test.txt") {
-		t.Error("File should not be staged after restoration")
-	}
-
-	// Verify restored state matches pre-state
-	if !restoredState.IsEmpty() {
-		t.Errorf("Restored state should be empty, but has files: %v", restoredState.StagedFiles)
-	}
-
-	t.Logf("Pre-state: %v, Current: %v, Restored: %v", preState.StagedFiles, currentState.StagedFiles, restoredState.StagedFiles)
 	t.Log("Signal interrupt test passed - staging state restored successfully")
 }
 

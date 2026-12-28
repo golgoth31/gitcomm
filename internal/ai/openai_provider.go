@@ -12,10 +12,11 @@ import (
 	"github.com/golgoth31/gitcomm/pkg/ai/prompt"
 	"github.com/golgoth31/gitcomm/pkg/conventional"
 	"github.com/openai/openai-go/v4"
-	"github.com/openai/openai-go/v4/option"
 	"github.com/openai/openai-go/v4/responses"
 	"github.com/openai/openai-go/v4/shared"
 )
+
+const openAIDefaultBaseURL = "https://api.openai.com/v1"
 
 // OpenAIProvider implements AIProvider for OpenAI
 type OpenAIProvider struct {
@@ -31,24 +32,9 @@ func NewOpenAIProvider(config *model.AIProviderConfig) AIProvider {
 		utils.Logger.Debug().Msg("OpenAI API key not provided")
 	}
 
-	timeout := providerTimeout(config.Timeout)
-	opts := []option.RequestOption{
-		option.WithAPIKey(config.APIKey),
-		option.WithHTTPClient(newAIHTTPClient(timeout)),
-		option.WithRequestTimeout(timeout),
-	}
-	if config.Endpoint != "" {
-		opts = append(opts, option.WithBaseURL(config.Endpoint))
-		if endpointUsesLoopbackHTTP(config.Endpoint) {
-			opts = append(opts, option.WithUnsafeAllowHTTP())
-		}
-	}
-
-	client := openai.NewClient(opts...)
-
 	return &OpenAIProvider{
 		config:    config,
-		client:    client,
+		client:    newOpenAIClient(config, openAIDefaultBaseURL),
 		generator: prompt.NewUnifiedPromptGenerator(),
 		validator: conventional.NewValidator(),
 	}
@@ -59,10 +45,8 @@ func (p *OpenAIProvider) GenerateCommitMessage(ctx context.Context, repoState *m
 	if p.config.APIKey == "" {
 		return "", fmt.Errorf("%w: OpenAI API key not configured", utils.ErrAIProviderUnavailable)
 	}
-	if p.config.Endpoint != "" {
-		if err := validateProviderEndpoint(p.config.Endpoint); err != nil {
-			return "", err
-		}
+	if err := validateProviderEndpoint(endpointOrDefault(p.config.Endpoint, openAIDefaultBaseURL)); err != nil {
+		return "", err
 	}
 
 	systemMsg, err := p.generator.GenerateSystemMessage(p.validator)
@@ -116,9 +100,12 @@ func (p *OpenAIProvider) GenerateCommitMessage(ctx context.Context, repoState *m
 		return "", mapOpenAIError(err)
 	}
 
+	if resp.Status == responses.ResponseStatusIncomplete {
+		return "", errResponseTruncated
+	}
 	content := resp.OutputText()
 	if content == "" {
-		return "", fmt.Errorf("%w: empty response from API", utils.ErrAIProviderUnavailable)
+		return "", errResponseEmpty
 	}
 
 	utils.Logger.Debug().Int("output_len", len(content)).Msg("Responses API response received")

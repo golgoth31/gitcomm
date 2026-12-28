@@ -109,7 +109,7 @@ func TestCommitService_GenerateWithAIRoutesToOpenRouter(t *testing.T) {
 		},
 	}
 
-	_, err := s.generateWithAIWithRetry(context.Background(), state, 0)
+	_, _, err := s.generateWithAIWithRetry(context.Background(), state, 0)
 	if err == nil {
 		t.Fatal("Expected error for unconfigured OpenRouter API key")
 	}
@@ -142,7 +142,7 @@ func TestCommitService_GenerateWithAIUnknownProvider(t *testing.T) {
 
 	s := NewCommitService(nil, &model.CommitOptions{}, cfg)
 
-	_, err := s.generateWithAIWithRetry(context.Background(), &model.RepositoryState{}, 0)
+	_, _, err := s.generateWithAIWithRetry(context.Background(), &model.RepositoryState{}, 0)
 	if err == nil {
 		t.Fatal("Expected error for unknown provider")
 	}
@@ -190,7 +190,7 @@ func TestCommitService_GenerateWithAIPreservesContextCancellation(t *testing.T) 
 		cancel()
 	}()
 
-	_, err := s.generateWithAIWithRetry(ctx, state, 0)
+	_, _, err := s.generateWithAIWithRetry(ctx, state, 0)
 	if err == nil {
 		t.Fatal("Expected error for cancelled context")
 	}

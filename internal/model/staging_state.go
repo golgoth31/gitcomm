@@ -1,58 +1,25 @@
 package model
 
-import (
-	"fmt"
-	"time"
-
-	"github.com/golgoth31/gitcomm/internal/utils"
-)
-
 // StagingState represents a snapshot of the git repository staging state at a specific point in time
 type StagingState struct {
-	// StagedFiles is the list of file paths that are staged
-	StagedFiles []string
+	// Index is a copy of the git index, used to restore the exact staging state
+	Index *IndexSnapshot
 
-	// CapturedAt is the timestamp when state was captured
-	CapturedAt time.Time
+	// Head is the current commit ("" before the first commit)
+	Head string
 
-	// RepositoryPath is the path to the git repository root
-	RepositoryPath string
+	// Fingerprint identifies the staged content; it ignores git's internal bookkeeping
+	Fingerprint string
 }
 
-// IsEmpty returns true if no files are staged
-func (s *StagingState) IsEmpty() bool {
-	return len(s.StagedFiles) == 0
-}
+// IndexSnapshot is a copy of git's index file. Copying the file keeps everything git
+// records in it: partially staged files, intent-to-add entries, renames and conflicts.
+type IndexSnapshot struct {
+	// Content is the raw index file content
+	Content []byte
 
-// Contains returns true if the specified file is staged
-func (s *StagingState) Contains(file string) bool {
-	for _, stagedFile := range s.StagedFiles {
-		if stagedFile == file {
-			return true
-		}
-	}
-	return false
-}
-
-// Diff returns files in this state but not in other (for restoration)
-func (s *StagingState) Diff(other *StagingState) []string {
-	if other == nil {
-		return s.StagedFiles
-	}
-
-	otherSet := make(map[string]bool)
-	for _, file := range other.StagedFiles {
-		otherSet[file] = true
-	}
-
-	var diff []string
-	for _, file := range s.StagedFiles {
-		if !otherSet[file] {
-			diff = append(diff, file)
-		}
-	}
-
-	return diff
+	// Exists is false for a repository where nothing was ever staged
+	Exists bool
 }
 
 // AutoStagingResult represents the result of an automatic staging operation
@@ -65,9 +32,6 @@ type AutoStagingResult struct {
 
 	// Success is the overall success status (true if all files staged)
 	Success bool
-
-	// Duration is the time taken for staging operation
-	Duration time.Duration
 }
 
 // HasFailures returns true if any files failed to stage
@@ -91,54 +55,4 @@ type StagingFailure struct {
 
 	// Error is the error that occurred during staging
 	Error error
-
-	// ErrorType is the type of error (permission, locked, conflict, etc.)
-	ErrorType string
-}
-
-// RestorationPlan represents the plan for restoring staging state to pre-CLI state
-type RestorationPlan struct {
-	// FilesToUnstage is the list of file paths to unstage (files staged by CLI)
-	FilesToUnstage []string
-
-	// PreCLIState is the captured pre-CLI staging state
-	PreCLIState *StagingState
-
-	// CurrentState is the current staging state (for validation)
-	CurrentState *StagingState
-}
-
-// IsEmpty returns true if no restoration is needed
-func (p *RestorationPlan) IsEmpty() bool {
-	return len(p.FilesToUnstage) == 0
-}
-
-// Validate validates that restoration plan is valid
-func (p *RestorationPlan) Validate() error {
-	if p.PreCLIState == nil {
-		return fmt.Errorf("%w: pre-CLI state is nil", utils.ErrRestorationPlanInvalid)
-	}
-
-	if p.CurrentState == nil {
-		return fmt.Errorf("%w: current state is nil", utils.ErrRestorationPlanInvalid)
-	}
-
-	// Verify FilesToUnstage is a subset of CurrentState.StagedFiles
-	currentSet := make(map[string]bool)
-	for _, file := range p.CurrentState.StagedFiles {
-		currentSet[file] = true
-	}
-
-	for _, file := range p.FilesToUnstage {
-		if !currentSet[file] {
-			return fmt.Errorf("%w: file %s is not currently staged", utils.ErrRestorationPlanInvalid, file)
-		}
-	}
-
-	return nil
-}
-
-// GetFilesToUnstage returns the list of files to unstage
-func (p *RestorationPlan) GetFilesToUnstage() []string {
-	return p.FilesToUnstage
 }

@@ -5,11 +5,11 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/golgoth31/gitcomm/internal/config"
 	"github.com/golgoth31/gitcomm/internal/model"
@@ -57,32 +57,59 @@ For more information, visit: https://github.com/golgoth31/gitcomm`,
 	Run: runCommand,
 }
 
-func runCommand(cmd *cobra.Command, args []string) {
+const exitCancelled = 130
+
+func runCommand(_ *cobra.Command, _ []string) {
 	utils.InitLogger(debug)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx)
+	stop()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
+	code := exitCode(err)
+	switch {
+	case errors.Is(err, utils.ErrNoChanges):
+		fmt.Println("No changes to commit.")
+	case code == exitCancelled:
+		fmt.Fprintln(os.Stderr, "Cancelled.")
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "Error: %s\n", repository.FormatErrorForDisplay(err))
+	}
+	os.Exit(code)
+}
+
+// exitCode maps the outcome of run to the process exit code.
+func exitCode(err error) int {
+	switch {
+	case err == nil, errors.Is(err, utils.ErrNoChanges):
+		return 0
+	case errors.Is(err, utils.ErrUserCancelled), errors.Is(err, context.Canceled):
+		return exitCancelled
+	default:
+		return 1
+	}
+}
+
+func run(ctx context.Context) error {
 
 	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: failed to load configuration: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
 	gitRepo, err := repository.NewGitRepository("", noSign, noRTK)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: failed to initialize git repository: %s\n", repository.FormatErrorForDisplay(err))
-		os.Exit(1)
+		return fmt.Errorf("failed to initialize git repository: %w", err)
 	}
 
 	if gitRepo.UsesRTK() {
 		fmt.Fprintln(os.Stderr, "Using rtk as git proxy")
 	} else {
 		fmt.Fprintln(os.Stderr, "Using git directly")
+	}
+
+	if hint := gitRepo.SigningHint(); hint != "" {
+		fmt.Fprintln(os.Stderr, hint)
 	}
 
 	options := &model.CommitOptions{
@@ -102,43 +129,7 @@ func runCommand(cmd *cobra.Command, args []string) {
 		Bool("skip_ai", options.SkipAI).
 		Msg("CLI options")
 
-	restoreDone := make(chan struct{})
-	commitService := service.NewCommitService(gitRepo, options, cfg)
-	commitService.SetRestoreDoneChannel(restoreDone)
-
-	go func() {
-		sig := <-sigChan
-		utils.Logger.Debug().Str("signal", sig.String()).Msg("Received interrupt signal")
-		cancel()
-	}()
-
-	var commitErr error
-	if err := commitService.CreateCommit(ctx); err != nil {
-		commitErr = err
-	}
-
-	if ctx.Err() == context.Canceled {
-		utils.Logger.Debug().Msg("Workflow cancelled by signal - waiting for restoration")
-
-		select {
-		case <-restoreDone:
-			utils.Logger.Debug().Msg("Restoration completed")
-		case <-time.After(5 * time.Second):
-			utils.Logger.Debug().Msg("Overall timeout exceeded - exiting")
-			fmt.Printf("Warning: Restoration did not complete in time.\n")
-		}
-
-		os.Exit(130)
-	}
-
-	if commitErr != nil {
-		if commitErr == utils.ErrNoChanges {
-			fmt.Println("No changes to commit.")
-			return
-		}
-		fmt.Fprintf(os.Stderr, "Error: commit failed: %s\n", repository.FormatErrorForDisplay(commitErr))
-		os.Exit(1)
-	}
+	return service.NewCommitService(gitRepo, options, cfg).CreateCommit(ctx)
 }
 
 func Execute() {

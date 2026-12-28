@@ -112,6 +112,11 @@ func TestRestorationTimeoutScenario(t *testing.T) {
 		t.Fatalf("Failed to create test file: %v", err)
 	}
 
+	preState, err := repo.CaptureStagingState(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to capture staging state: %v", err)
+	}
+
 	cmd = exec.Command("git", "-C", tmpDir, "add", testFile)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("Failed to stage file: %v", err)
@@ -122,14 +127,12 @@ func TestRestorationTimeoutScenario(t *testing.T) {
 	defer cancel()
 
 	// Attempt restoration with timeout context
-	// This should complete quickly (no files to unstage) or timeout
 	startTime := time.Now()
-	err = repo.UnstageFiles(timeoutCtx, []string{testFile})
+	err = repo.RestoreStagingState(timeoutCtx, preState, "")
 	duration := time.Since(startTime)
 
 	if err != nil {
-		// Error is acceptable (file might not be staged, or timeout)
-		t.Logf("Restoration returned error (expected): %v", err)
+		t.Errorf("Restoration failed: %v", err)
 	}
 
 	// Verify timeout is respected (should complete within 3 seconds or timeout)

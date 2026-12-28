@@ -14,6 +14,8 @@ import (
 	"github.com/golgoth31/gitcomm/pkg/conventional"
 )
 
+const anthropicDefaultBaseURL = "https://api.anthropic.com"
+
 // AnthropicProvider implements AIProvider for Anthropic
 type AnthropicProvider struct {
 	config    *model.AIProviderConfig
@@ -31,11 +33,9 @@ func NewAnthropicProvider(config *model.AIProviderConfig) AIProvider {
 	timeout := providerTimeout(config.Timeout)
 	opts := []option.RequestOption{
 		option.WithAPIKey(config.APIKey),
+		option.WithBaseURL(endpointOrDefault(config.Endpoint, anthropicDefaultBaseURL)),
 		option.WithHTTPClient(newAIHTTPClient(timeout)),
 		option.WithRequestTimeout(timeout),
-	}
-	if config.Endpoint != "" {
-		opts = append(opts, option.WithBaseURL(config.Endpoint))
 	}
 
 	client := anthropic.NewClient(opts...)
@@ -53,10 +53,8 @@ func (p *AnthropicProvider) GenerateCommitMessage(ctx context.Context, repoState
 	if p.config.APIKey == "" {
 		return "", fmt.Errorf("%w: Anthropic API key not configured", utils.ErrAIProviderUnavailable)
 	}
-	if p.config.Endpoint != "" {
-		if err := validateProviderEndpoint(p.config.Endpoint); err != nil {
-			return "", err
-		}
+	if err := validateProviderEndpoint(endpointOrDefault(p.config.Endpoint, anthropicDefaultBaseURL)); err != nil {
+		return "", err
 	}
 
 	systemMsg, err := p.generator.GenerateSystemMessage(p.validator)
@@ -99,13 +97,16 @@ func (p *AnthropicProvider) GenerateCommitMessage(ctx context.Context, repoState
 		return "", p.mapSDKError(err)
 	}
 
+	if resp.StopReason == anthropic.StopReasonMaxTokens {
+		return "", errResponseTruncated
+	}
 	if len(resp.Content) == 0 {
 		return "", fmt.Errorf("%w: no response from API", utils.ErrAIProviderUnavailable)
 	}
 
 	content := resp.Content[0].Text
 	if content == "" {
-		return "", fmt.Errorf("%w: empty response from API", utils.ErrAIProviderUnavailable)
+		return "", errResponseEmpty
 	}
 
 	return content, nil
@@ -120,22 +121,22 @@ func (p *AnthropicProvider) mapSDKError(err error) error {
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {
 		case 401, 403:
-			return fmt.Errorf("%w: API key invalid", utils.ErrAIProviderUnavailable)
+			return fmt.Errorf("%w: API key invalid: %w", utils.ErrAIProviderUnavailable, err)
 		case 429:
-			return fmt.Errorf("%w: rate limit exceeded", utils.ErrAIProviderUnavailable)
+			return fmt.Errorf("%w: rate limit exceeded: %w", utils.ErrAIProviderUnavailable, err)
 		}
 	}
 
 	errStr := strings.ToLower(err.Error())
 	if strings.Contains(errStr, "authentication") || strings.Contains(errStr, "401") {
-		return fmt.Errorf("%w: API key invalid", utils.ErrAIProviderUnavailable)
+		return fmt.Errorf("%w: API key invalid: %w", utils.ErrAIProviderUnavailable, err)
 	}
 	if strings.Contains(errStr, "rate limit") || strings.Contains(errStr, "429") {
-		return fmt.Errorf("%w: rate limit exceeded", utils.ErrAIProviderUnavailable)
+		return fmt.Errorf("%w: rate limit exceeded: %w", utils.ErrAIProviderUnavailable, err)
 	}
 	if strings.Contains(errStr, "timeout") || strings.Contains(errStr, "deadline") {
-		return fmt.Errorf("%w: timeout", utils.ErrAIProviderUnavailable)
+		return fmt.Errorf("%w: timeout: %w", utils.ErrAIProviderUnavailable, err)
 	}
 
-	return fmt.Errorf("%w: %v", utils.ErrAIProviderUnavailable, err)
+	return fmt.Errorf("%w: %w", utils.ErrAIProviderUnavailable, err)
 }
