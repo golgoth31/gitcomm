@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1](https://github.com/golgoth31/gitcomm/compare/v3.0.0...v3.0.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **deps:** update module go.yaml.in/yaml/v3 to v3.0.6 ([#50](https://github.com/golgoth31/gitcomm/issues/50)) ([303a2a6](https://github.com/golgoth31/gitcomm/commit/303a2a683b6466eb24d36db9eaa3896e0b8fd309))
+* **deps:** update module go.yaml.in/yaml/v3 to v4 ([#51](https://github.com/golgoth31/gitcomm/issues/51)) ([546ba31](https://github.com/golgoth31/gitcomm/commit/546ba31cc275794c61aca33b41f4315f8f1ac34d))
+
 ## [3.0.0](https://github.com/golgoth31/gitcomm/compare/v2.5.0...v3.0.0) (2026-12-28)
 
 
