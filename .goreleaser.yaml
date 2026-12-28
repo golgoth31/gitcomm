@@ -35,10 +35,8 @@ archives:
     name_template: "{{ .Binary }}_{{ .Tag }}_{{ .Os }}_{{ .Arch }}"
 checksum:
   name_template: "gitcomm_SHA256SUMS.txt"
+# release-please creates the release and its notes; GoReleaser only adds the binaries
+release:
+  mode: keep-existing
 changelog:
-  sort: asc
-  filters:
-    exclude:
-      - "^docs:"
-      - "^test:"
-      - "^Merge branch"
+  disable: true
