@@ -15,6 +15,28 @@ func TestRedactSecrets_RemovesSecret(t *testing.T) {
 		text   string
 		secret string
 	}{
+		{"xml attribute", `<password hint="hunter2">x</password>`, "hunter2"},
+		{"xml element with attribute", `<password type="plain">hunter2</password>`, "hunter2"},
+		{"xml key and value attributes", `<add key="password" value="hunter2" />`, "hunter2"},
+		{"comparison with later tag", `if token name="hunter2" >`, "hunter2"},
+		{"type conversion", `password = str("hunter2")`, "hunter2"},
+		{"string conversion", `token := string("hunter2")`, "hunter2"},
+		{"env value starting with keyword", "DB_PASSWORD=true,hunter2", "hunter2"},
+		{"env value starting with variable", "DB_PASSWORD=$ABC#hunter2", "hunter2"},
+		{"yaml value starting with variable", "password: $X9,hunter2", "hunter2"},
+		{"value on next line", "+password =\n+  \"hunter2\"", "hunter2"},
+		{"value on next line without indentation", "+password =\n+\"hunter2\"", "hunter2"},
+		{"json value on next line", "+  \"password\":\n+    \"hunter2\"", "hunter2"},
+		{"yaml block", "+password: |\n+  first\n+  hunter2\n+user: bob", "hunter2"},
+		{"yaml list", "+tokens:\n+  - abc\n+  - hunter2\n+user: bob", "hunter2"},
+		{"multi-line slice", "+\ttokens := []string{\n+\t\t\"abc\",\n+\t\t\"hunter2\",\n+\t}", "hunter2"},
+		{"multi-line call", "+\ttoken := login(\n+\t\tuser,\n+\t\t\"hunter2\",\n+\t)", "hunter2"},
+		{"triple quoted string", "+password = \"\"\"\n+hunter2\n+\"\"\"", "hunter2"},
+		{"long triple quoted string", "+password = \"\"\"\n+abc\n+hunter2\n+\"\"\"", "hunter2"},
+		{"raw string", "+password := `\n+abc\n+hunter2\n+`", "hunter2"},
+		{"line continuation", "+password = \\\n+  \"hunter2\"", "hunter2"},
+		{"kubernetes env", "+  - name: DB_PASSWORD\n+    value: hunter2", "hunter2"},
+		{"json name and value", "+  \"name\": \"DB_PASSWORD\",\n+  \"value\": \"hunter2\"", "hunter2"},
 		{"call-like env value", "DB_PASSWORD=hunter(2)", "hunter(2)"},
 		{"call-like yaml value", "password: hunter(2)", "hunter(2)"},
 		{"unquoted nested key", "token = login(password=hunter2)", "hunter2"},
@@ -134,6 +156,10 @@ func TestRedactSecrets_KeepsOrdinaryCode(t *testing.T) {
 		"api_key: ${OPENAI_API_KEY}  # Use environment variable",
 		`os.Getenv("DB_PASSWORD")`,
 		"password?: string;",
+		"+\tif token != nil {\n+\t\treturn user\n+\t}",
+		"+\ttoken := parse(first)\n+\treturn user",
+		"+tokens := []string{}\n+user := bob",
+		"+func Token(t *testing.T) {\n+\tuser := bob\n+}",
 		"tokenCount = 500",
 		"api_key: ${OPENAI_API_KEY}",
 		`password = ""`,
@@ -149,6 +175,28 @@ func TestRedactSecrets_KeepsOrdinaryCode(t *testing.T) {
 			}
 			if ContainsSecrets(text) {
 				t.Errorf("ContainsSecrets(%q) = true, want false", text)
+			}
+		})
+	}
+}
+
+func TestRedactSecrets_StopsAtEndOfBlock(t *testing.T) {
+	t.Parallel()
+	const kept = "user: bob"
+	tests := map[string]string{
+		"dedent":     "+password: |\n+  hunter2\n+" + kept,
+		"list item":  "+- password: |\n+    hunter2\n+  " + kept,
+		"string end": "+password = `\n+hunter2\n+`\n+" + kept,
+		"next hunk":  "+password:\n@@ -1 +1 @@\n+  " + kept,
+		"next file":  "+password:\ndiff --git a/x b/x\n+  " + kept,
+		"name pair":  "+- name: DB_PASSWORD\n+  value: hunter2\n+  " + kept,
+	}
+	for name, text := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := RedactSecrets(text)
+			if strings.Contains(got, "hunter2") || !strings.Contains(got, kept) {
+				t.Errorf("RedactSecrets() = %q, want only the block redacted", got)
 			}
 		})
 	}
