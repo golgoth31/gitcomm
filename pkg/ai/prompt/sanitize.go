@@ -160,8 +160,16 @@ func (t *valueTracker) next(line string, opens continuation) bool {
 
 	if t.inValue {
 		if t.quote != "" {
-			if strings.Contains(content, t.quote) {
-				t.quote, t.inValue = "", t.block
+			if !strings.Contains(content, t.quote) {
+				return true
+			}
+			t.quote, t.inValue = "", t.block
+			if opens.follows || pair {
+				// The line opens another value, or the string had ended before this hunk
+				if t.block {
+					indent = min(indent, t.indent)
+				}
+				*t = valueTracker{inValue: true, first: true, pair: pair, indent: indent, quote: opens.quote, block: t.block}
 			}
 			return true
 		}
