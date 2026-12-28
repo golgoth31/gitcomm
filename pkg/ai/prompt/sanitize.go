@@ -43,6 +43,7 @@ var (
 	sensitiveNamePair = regexp.MustCompile(`(?i)^[+\- ]?\s*(?:-\s+)?["']?(?:name|key)["']?\s*[:=]\s*["']?` + sensitiveName + `["']?,?\s*$`)
 	// valueOnNextLine matches a value that only opens a string, block, list or call.
 	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|(?:[!&]\S+\s+)*[|>][-+\d]*(?:\s+#.*)?|\\)?\s*$`)
+	hunkHeader      = regexp.MustCompile(`^@@+ [-+\d, ]*@@+ ?`)
 	diffPrefix      = regexp.MustCompile(`^[+\- ]`)
 	diffStructure   = regexp.MustCompile(`^(?:@@|diff )`)
 	sensitiveFlag   = regexp.MustCompile(`(?i)(--?[\w-]*(?:key|secret|token|passphrase|password|passwd|pwd)[\w-]*)\s+[^\s-]`)
@@ -97,7 +98,8 @@ func redactLines(lines []string) string {
 	var oldFile, newFile valueTracker
 	for i, line := range lines {
 		if diffStructure.MatchString(line) {
-			oldFile, newFile = valueTracker{}, valueTracker{}
+			redacted, tracker := startHunk(line)
+			lines[i], oldFile, newFile = redacted, tracker, tracker
 			continue
 		}
 		// Without its prefix, a removed line is not mistaken for a command line flag
@@ -120,6 +122,20 @@ func redactLines(lines []string) string {
 	return strings.Join(lines, "\n")
 }
 
+// startHunk redacts a line of diff structure and returns the state that the hunk starts in.
+// Git ends a hunk header with the closest preceding line of the file that is not indented,
+// so the hunk may lie within a sensitive block that this line opens.
+func startHunk(line string) (string, valueTracker) {
+	var tracker valueTracker
+	header := hunkHeader.FindString(line)
+	heading, opens := redactLine(line[len(header):])
+	if header != "" {
+		tracker.next(" "+line[len(header):], opens)
+		tracker.first = false // lines may be missing in between
+	}
+	return header + heading, tracker
+}
+
 // valueTracker follows a sensitive value that continues on the next lines: up to the
 // closing quote of a multi-line string, otherwise for as long as lines are indented
 // deeper than the key.
@@ -129,6 +145,7 @@ type valueTracker struct {
 	pair    bool   // the key is a name and value pair, whose value has an indentation of its own
 	indent  int    // indentation of the key
 	quote   string // closing quote of a multi-line string
+	block   bool   // the string is nested in a block, which goes on after the string
 }
 
 // next advances to line and reports whether the whole line belongs to a value.
@@ -139,23 +156,36 @@ func (t *valueTracker) next(line string, opens continuation) bool {
 		return t.inValue
 	}
 	indent := len(line) - len(content)
+	pair := sensitiveNamePair.MatchString(line)
 
 	if t.inValue {
 		if t.quote != "" {
-			t.inValue = !strings.Contains(content, t.quote)
+			if strings.Count(content, t.quote)%2 == 0 {
+				return true // no quote, or one string ends and another one starts
+			}
+			t.quote, t.inValue = "", t.block
+			if opens.follows || pair {
+				// The line opens another value, or the string had ended before this hunk
+				if t.block {
+					indent = min(indent, t.indent)
+				}
+				*t = valueTracker{inValue: true, first: true, pair: pair, indent: indent, quote: opens.quote, block: t.block}
+			}
 			return true
 		}
 		if t.first || indent > t.indent {
 			if t.pair {
 				t.pair, t.indent = false, indent
 			}
-			t.first = false
-			t.quote = continuationOf(content).quote
+			t.first = opens.follows || pair // a nested key has a first line of its own
+			if t.first {
+				t.indent = min(t.indent, indent)
+			}
+			t.quote, t.block = continuationOf(content).quote, true
 			return true
 		}
 	}
 
-	pair := sensitiveNamePair.MatchString(line)
 	*t = valueTracker{inValue: opens.follows || pair, first: true, pair: pair, indent: indent, quote: opens.quote}
 	return false
 }
