@@ -11,8 +11,8 @@ const redactedSecret = "[REDACTED]"
 
 const (
 	secretKey = `[\w.-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|passphrase|password|passwd|pwd|credential|authorization|_pass)[\w.-]*`
-	// secretKeyEnd allows a closing quote (JSON), an escaped one, and a string type annotation.
-	secretKeyEnd = `\\?["'\x60]?(?:\s*:?\s*\b(?:string|str)\b)?`
+	// secretKeyEnd allows a closing quote (JSON), an escaped one, and a type annotation.
+	secretKeyEnd = `\\?["'\x60]?(?:\s*:?\s*(?:\[\])?\b[\w.]+\b)?`
 	secretValue  = `\\"[^"\\\n]*|"(?:[^"\\\n]|\\.)*|'(?:[^'\\\n]|\\.)*|\x60[^\x60\n]*|(?:bearer|basic|digest|token)\s+[^\s"'\x60]+|[^\s"'\x60]\S*`
 )
 
@@ -35,8 +35,11 @@ var (
 	urlCredentials = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"']*:)[^\s/@"']+@`)
 	authScheme     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
 	// yamlSecret covers unquoted YAML scalars, which may contain spaces.
-	yamlSecret   = regexp.MustCompile(`(?im)^([+\- ]?\s*(?:-\s+)?` + secretKey + `)(:\s+)([^\s"'\x60#].*)$`)
-	assignSecret = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `)(\s*(?::=|=>|[=!]=+|[:=])\s*)(` + secretValue + `)`)
+	yamlSecret = regexp.MustCompile(`(?im)^([+\- ]?\s*(?:-\s+)?` + secretKey + `)(:\s+)([^\s"'\x60#].*)$`)
+	// secretLine is a sensitive key assigned an unquoted value, up to the end of the line.
+	secretLine    = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `\s*(?::=|=>|[=!]=+|[:=])\s*)([^\s"'\x60\\].*)`)
+	stringLiteral = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\x60[^\x60\n]*\x60?`)
+	assignSecret  = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `)(\s*(?::=|=>|[=!]=+|[:=])\s*)(` + secretValue + `)`)
 
 	// codeExpression recognizes values computed by code rather than written literally:
 	// a call (possibly cut at a space between arguments), a slice or map, or a keyword.
@@ -44,7 +47,9 @@ var (
 	// variableRef only accepts $NAME in upper case: a password may start with a dollar sign.
 	variableRef = regexp.MustCompile(`^(?:\$\{\w+\}|\$[A-Z_][A-Z0-9_]*|\$?\{\{(?:[^{}]*\}\})?)$`)
 	allDigits   = regexp.MustCompile(`^\d+$`)
-	quantityKey = regexp.MustCompile(`(?i)tokens|count|limit|max|min|size|len|num|ttl|expir|timeout`)
+	// quantityKey names token counts and limits, whose numeric values are not credentials.
+	quantityKey = regexp.MustCompile(`(?i)tokens|token[_-]?(?:count|limit|size|length)`)
+	passwordKey = regexp.MustCompile(`(?i)pass|pwd|secret|credential`)
 	plainWord   = regexp.MustCompile(`^[a-z]+$`)
 )
 
@@ -66,6 +71,9 @@ func RedactSecrets(text string) string {
 	}
 	text = urlCredentials.ReplaceAllString(text, "${1}"+redactedSecret+"@")
 	text = replaceSubmatches(yamlSecret, text, redactAssignment)
+	text = replaceSubmatches(secretLine, text, func(m []string) string {
+		return m[1] + redactLiterals(m[2])
+	})
 	text = replaceSubmatches(assignSecret, text, redactAssignment)
 	return replaceSubmatches(authScheme, text, func(m []string) string {
 		if plainWord.MatchString(m[2]) {
@@ -78,6 +86,17 @@ func RedactSecrets(text string) string {
 func replaceSubmatches(re *regexp.Regexp, text string, replace func([]string) string) string {
 	return re.ReplaceAllStringFunc(text, func(match string) string {
 		return replace(re.FindStringSubmatch(match))
+	})
+}
+
+// redactLiterals redacts every non-empty string literal in a line of code.
+func redactLiterals(code string) string {
+	return stringLiteral.ReplaceAllStringFunc(code, func(literal string) string {
+		quote := literal[:1]
+		if strings.Trim(literal, quote) == "" {
+			return literal
+		}
+		return quote + redactedSecret + quote
 	})
 }
 
@@ -120,7 +139,8 @@ func isLiteralSecret(key, separator, value string) bool {
 	if isCodeAssignment && codeExpression.MatchString(value) {
 		return false
 	}
-	return !allDigits.MatchString(bare) || !quantityKey.MatchString(key)
+	isQuantity := allDigits.MatchString(bare) && quantityKey.MatchString(key) && !passwordKey.MatchString(key)
+	return !isQuantity
 }
 
 // fenceUntrusted wraps repository data in markers that the data cannot forge:
