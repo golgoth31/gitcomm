@@ -64,6 +64,8 @@ func TestRedactSecrets_RemovesSecret(t *testing.T) {
 		{"new string after one named in hunk header", "@@ -8 +8 @@ var token = `\n+password := `\n+abc\n+hunter2\n+`", "hunter2"},
 		{"string closed and reopened on one line", "+token := `\n+abc`; password := `\n+hunter2\n+`", "hunter2"},
 		{"string reopened within block", "+secrets := map[string]string{\n+\t\"a\": `\n+abc`, \"token\": `\n+x\n+`,\n+\t\"b\": \"hunter2\",\n+}", "hunter2"},
+		{"concatenated raw strings", "+password := `abc\n+def` + `\n+hunter2\n+`", "hunter2"},
+		{"string reopened under other key in block", "+secrets := map[string]string{\n+\t\"a\": `\n+abc`, \"b\": `\n+hunter2\n+`,\n+}", "hunter2"},
 		{"line continuation", "+password = \\\n+  \"hunter2\"", "hunter2"},
 		{"kubernetes env", "+  - name: DB_PASSWORD\n+    value: hunter2", "hunter2"},
 		{"json name and value", "+  \"name\": \"DB_PASSWORD\",\n+  \"value\": \"hunter2\"", "hunter2"},

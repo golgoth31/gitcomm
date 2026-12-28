@@ -160,8 +160,8 @@ func (t *valueTracker) next(line string, opens continuation) bool {
 
 	if t.inValue {
 		if t.quote != "" {
-			if !strings.Contains(content, t.quote) {
-				return true
+			if strings.Count(content, t.quote)%2 == 0 {
+				return true // no quote, or one string ends and another one starts
 			}
 			t.quote, t.inValue = "", t.block
 			if opens.follows || pair {
