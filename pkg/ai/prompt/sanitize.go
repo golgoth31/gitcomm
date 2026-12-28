@@ -9,13 +9,6 @@ import (
 
 const redactedSecret = "[REDACTED]"
 
-const (
-	secretKey = `[\w.-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|passphrase|password|passwd|pwd|credential|authorization|_pass)[\w.-]*`
-	// secretKeyEnd allows a closing quote (JSON), an escaped one, and a type annotation.
-	secretKeyEnd = `\\?["'\x60]?(?:\s*:?\s*(?:\[\])?\b[\w.]+\b)?`
-	secretValue  = `\\"[^"\\\n]*|"(?:[^"\\\n]|\\.)*|'(?:[^'\\\n]|\\.)*|\x60[^\x60\n]*|(?:bearer|basic|digest|token)\s+[^\s"'\x60]+|[^\s"'\x60]\S*`
-)
-
 // secretFormats match credentials that are recognizable on their own.
 // A private key without its END line is redacted to the end of the text.
 var secretFormats = []*regexp.Regexp{
@@ -34,29 +27,46 @@ var secretFormats = []*regexp.Regexp{
 var (
 	urlCredentials = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"']*:)[^\s/@"']+@`)
 	authScheme     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
-	// yamlSecret covers unquoted YAML scalars, which may contain spaces.
-	yamlSecret = regexp.MustCompile(`(?im)^([+\- ]?\s*(?:-\s+)?` + secretKey + `)(:\s+)([^\s"'\x60#].*)$`)
-	// secretLine is a sensitive key assigned an unquoted value, up to the end of the line.
-	secretLine    = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `\s*(?::=|=>|[=!]=+|[:=])\s*)([^\s"'\x60\\].*)`)
-	stringLiteral = regexp.MustCompile(`"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\x60[^\x60\n]*\x60?`)
-	assignSecret  = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `)(\s*(?::=|=>|[=!]=+|[:=])\s*)(` + secretValue + `)`)
+	plainWord      = regexp.MustCompile(`^[a-z]+$`)
 
-	// codeExpression recognizes values computed by code rather than written literally:
-	// a call (possibly cut at a space between arguments), a slice or map, or a keyword.
-	codeExpression = regexp.MustCompile(`^(?:[A-Za-z_][\w.]*\((?:.*[,)][,;(){}]*)?|\[\]\w.*|map\[\w+\].*|new|await)$`)
-	// variableRef only accepts $NAME in upper case: a password may start with a dollar sign.
-	variableRef = regexp.MustCompile(`^(?:\$\{\w+\}|\$[A-Z_][A-Z0-9_]*|\$?\{\{(?:[^{}]*\}\})?)$`)
-	allDigits   = regexp.MustCompile(`^\d+$`)
+	// sensitiveKey matches a sensitive name and whatever introduces its value.
+	// Group 1 is the name.
+	sensitiveKey = regexp.MustCompile(`(?i)(` + sensitiveName + `)(?:` + strings.Join([]string{
+		`\\?["'\x60]?\]?[?!]?\s*(?::=|=>|[=!]=+|[:=])`, // key = value, "key": value, m["key"] = value
+		`\s+(?:\[\])?[\w.]+\s+=`,                       // key Type = value
+		`\\?["'\x60]\s*,`,                              // set("key", value)
+		`\\?["'\x60]\s+[\w.-]+\s*=`,                    // key="name" value="value"
+		`\s*\(\s*["'\x60]`,                             // setKey("value")
+		`(?:\s[^<>]*)?>`,                               // <key>value, <key attribute="value">value
+	}, "|") + `)\s*`)
+	// sensitiveNamePair is the first line of a name and value pair, such as a Kubernetes variable.
+	sensitiveNamePair = regexp.MustCompile(`(?i)^[+\- ]?\s*(?:-\s+)?["']?(?:name|key)["']?\s*[:=]\s*["']?` + sensitiveName + `["']?,?\s*$`)
+	// valueOnNextLine matches a value that only opens a string, block, list or call.
+	valueOnNextLine = regexp.MustCompile(`^(?:[\w.\[\]*&]*[({\[]|"""|'''|\x60|(?:[!&]\S+\s+)*[|>][-+\d]*(?:\s+#.*)?|\\)?\s*$`)
+	diffPrefix      = regexp.MustCompile(`^[+\- ]`)
+	diffStructure   = regexp.MustCompile(`^(?:@@|diff )`)
+	sensitiveFlag   = regexp.MustCompile(`(?i)(--?[\w-]*(?:key|secret|token|passphrase|password|passwd|pwd)[\w-]*)\s+[^\s-]`)
+
+	// The value* patterns recognize values that cannot be a secret.
+	valueEmpty    = regexp.MustCompile(`^[\s"'\x60\\,;(){}\[\]]*$`)
+	valueType     = regexp.MustCompile(`(?i)^(?:string|str|int|bool|boolean|number|any|null|nil|none|undefined|true|false)` + valueEnd)
+	valueNumber   = regexp.MustCompile(`^\d+` + valueEnd)
+	valueVariable = regexp.MustCompile(`^(?:"?(?:\$\{\w+\}|\$[A-Z_][A-Z0-9_]*)"?|\$?\{\{[^{}"'\x60]*\}\})(?:` + valueEnd + `|\s+#)`)
+	valueCode     = regexp.MustCompile(`^(?:[A-Za-z_][\w.]*\((?:[^"'\x60]*\))?|(?:\[\]|map\[\w+\])[\w.\[\]*]+\{?\}?)[\s,;(){}]*$`)
+	emptyLiteral  = regexp.MustCompile(`""|''|\x60\x60`)
+	// codeAssignment excludes KEY=value and key: value, which env and YAML files take literally.
+	codeAssignment = regexp.MustCompile(`(?::|\s)=\s*$`)
+	longNumber     = regexp.MustCompile(`\d{6,}`)
+
 	// quantityKey names token counts and limits, whose numeric values are not credentials.
 	quantityKey = regexp.MustCompile(`(?i)tokens|token[_-]?(?:count|limit|size|length)`)
 	passwordKey = regexp.MustCompile(`(?i)pass|pwd|secret|credential`)
-	plainWord   = regexp.MustCompile(`^[a-z]+$`)
 )
 
-var typeOrEmptyValues = map[string]bool{
-	"string": true, "str": true, "int": true, "bool": true, "boolean": true, "number": true, "any": true,
-	"null": true, "nil": true, "none": true, "undefined": true, "true": true, "false": true,
-}
+const sensitiveName = `[\w.-]*(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|passphrase|password|passwd|pwd|credential|authorization|_pass)[\w.-]*`
+
+// valueEnd is what may follow a harmless value on the same line.
+const valueEnd = `(?:\s*(?:$|\{\s*$|[,;)}](?:$|[\s"'),;}\]])))`
 
 // ContainsSecrets reports whether RedactSecrets would remove anything from text.
 func ContainsSecrets(text string) bool {
@@ -70,77 +80,151 @@ func RedactSecrets(text string) string {
 		text = format.ReplaceAllString(text, redactedSecret)
 	}
 	text = urlCredentials.ReplaceAllString(text, "${1}"+redactedSecret+"@")
-	text = replaceSubmatches(yamlSecret, text, redactAssignment)
-	text = replaceSubmatches(secretLine, text, func(m []string) string {
-		return m[1] + redactLiterals(m[2])
-	})
-	text = replaceSubmatches(assignSecret, text, redactAssignment)
-	return replaceSubmatches(authScheme, text, func(m []string) string {
+	text = authScheme.ReplaceAllStringFunc(text, func(match string) string {
+		m := authScheme.FindStringSubmatch(match)
 		if plainWord.MatchString(m[2]) {
-			return m[0] // prose such as "basic authentication"
+			return match // prose such as "basic authentication"
 		}
 		return m[1] + " " + redactedSecret
 	})
+	return redactLines(strings.Split(text, "\n"))
 }
 
-func replaceSubmatches(re *regexp.Regexp, text string, replace func([]string) string) string {
-	return re.ReplaceAllStringFunc(text, func(match string) string {
-		return replace(re.FindStringSubmatch(match))
-	})
-}
-
-// redactLiterals redacts every non-empty string literal in a line of code.
-func redactLiterals(code string) string {
-	return stringLiteral.ReplaceAllStringFunc(code, func(literal string) string {
-		quote := literal[:1]
-		if strings.Trim(literal, quote) == "" {
-			return literal
+// redactLines redacts line by line, and follows sensitive values over several lines.
+// A diff interleaves two versions of a file, so each version is followed on its own:
+// removed lines belong to the old one, added lines to the new one, other lines to both.
+func redactLines(lines []string) string {
+	var oldFile, newFile valueTracker
+	for i, line := range lines {
+		if diffStructure.MatchString(line) {
+			oldFile, newFile = valueTracker{}, valueTracker{}
+			continue
 		}
-		return quote + redactedSecret + quote
-	})
+		// Without its prefix, a removed line is not mistaken for a command line flag
+		prefix := diffPrefix.FindString(line)
+		redacted, next := redactLine(line[len(prefix):])
+		redacted = prefix + redacted
+		inValue := false
+		if !strings.HasPrefix(line, "+") {
+			inValue = oldFile.next(line, next)
+		}
+		if !strings.HasPrefix(line, "-") {
+			inValue = newFile.next(line, next) || inValue
+		}
+
+		if content := strings.TrimLeft(line, "+- \t"); inValue && !valueEmpty.MatchString(content) {
+			redacted = line[:len(line)-len(content)] + redactedSecret
+		}
+		lines[i] = redacted
+	}
+	return strings.Join(lines, "\n")
 }
 
-// redactAssignment receives the full match, key, separator and value.
-func redactAssignment(m []string) string {
-	key, separator, value := m[1], m[2], m[3]
-	if !isLiteralSecret(key, separator, value) {
-		// The value may itself contain an assignment, such as login(password="x")
-		return key + separator + RedactSecrets(value)
-	}
-	quote := ""
-	if strings.HasPrefix(value, `\"`) {
-		quote = `\"`
-	} else if strings.ContainsAny(value[:1], "\"'`") {
-		quote = value[:1]
-	}
-	return key + separator + quote + redactedSecret
+// valueTracker follows a sensitive value that continues on the next lines: up to the
+// closing quote of a multi-line string, otherwise for as long as lines are indented
+// deeper than the key.
+type valueTracker struct {
+	inValue bool
+	first   bool   // no line has followed the key yet; the first one always belongs to the value
+	pair    bool   // the key is a name and value pair, whose value has an indentation of its own
+	indent  int    // indentation of the key
+	quote   string // closing quote of a multi-line string
 }
 
-func isLiteralSecret(key, separator, value string) bool {
-	unquoted := strings.TrimLeft(value, "\\\"'`")
-	if unquoted == "" {
-		return false
+// next advances to line and reports whether the whole line belongs to a value.
+// opens is the continuation that a sensitive key on this line announces.
+func (t *valueTracker) next(line string, opens continuation) bool {
+	content := strings.TrimLeft(line, "+- \t")
+	if content == "" {
+		return t.inValue
 	}
-	if variableRef.MatchString(unquoted) {
-		// Single quotes prevent $NAME from being expanded
-		return strings.HasPrefix(value, "'$") && !strings.HasPrefix(unquoted, "${")
-	}
-	if unquoted != value {
-		return true
+	indent := len(line) - len(content)
+
+	if t.inValue {
+		if t.quote != "" {
+			t.inValue = !strings.Contains(content, t.quote)
+			return true
+		}
+		if t.first || indent > t.indent {
+			if t.pair {
+				t.pair, t.indent = false, indent
+			}
+			t.first = false
+			t.quote = continuationOf(content).quote
+			return true
+		}
 	}
 
-	bare := strings.TrimRight(value, ",;(){}")
-	if typeOrEmptyValues[strings.ToLower(bare)] {
-		return false
+	pair := sensitiveNamePair.MatchString(line)
+	*t = valueTracker{inValue: opens.follows || pair, first: true, pair: pair, indent: indent, quote: opens.quote}
+	return false
+}
+
+// continuation describes how the value of a sensitive key goes on in the next line.
+type continuation struct {
+	follows bool
+	quote   string // closing quote, if the value is a multi-line string
+}
+
+// continuationOf inspects the part of a line that follows a sensitive key.
+func continuationOf(value string) continuation {
+	for _, quote := range []string{`"""`, "'''", "`"} {
+		if strings.Count(value, quote)%2 == 1 {
+			return continuation{follows: true, quote: quote}
+		}
 	}
-	// KEY=value without spaces is how env files are written, so it is taken literally
-	operator := strings.TrimSpace(separator)
-	isCodeAssignment := operator == ":=" || operator == "=" && separator != operator
-	if isCodeAssignment && codeExpression.MatchString(value) {
-		return false
+	return continuation{follows: valueOnNextLine.MatchString(value)}
+}
+
+// redactLine redacts everything that follows a sensitive key, unless it is known to be
+// harmless. Hiding too much of a line is preferred to guessing where a value ends.
+func redactLine(line string) (string, continuation) {
+	if m := sensitiveFlag.FindStringSubmatchIndex(line); m != nil {
+		before, _ := redactLine(line[:m[3]])
+		return before + " " + redactedSecret, continuation{follows: strings.HasSuffix(line, "\\")}
 	}
-	isQuantity := allDigits.MatchString(bare) && quantityKey.MatchString(key) && !passwordKey.MatchString(key)
-	return !isQuantity
+	m := sensitiveKey.FindStringSubmatchIndex(line)
+	if m == nil {
+		return line, continuation{}
+	}
+	key, separator, value := line[m[2]:m[3]], line[m[3]:m[1]], line[m[1]:]
+	if strings.HasSuffix(separator, ">") && strings.Contains(separator, "=") && !strings.HasSuffix(separator, "=>") {
+		return line[:m[3]] + " " + redactedSecret, continuation{follows: strings.TrimSpace(value) == ""} // attributes may hold the secret
+	}
+	next := continuationOf(value)
+	harmless := harmlessPrefix(key, separator, value)
+	if harmless < 0 {
+		return line[:m[1]] + redactedSecret, next
+	}
+	rest, restNext := redactLine(value[harmless:])
+	if restNext.follows {
+		next = restNext
+	}
+	return line[:m[1]+harmless] + rest, next
+}
+
+// harmlessPrefix returns how much of text, the value of key, is known to be harmless, or -1.
+func harmlessPrefix(key, separator, text string) int {
+	withoutEmpty := emptyLiteral.ReplaceAllString(text, "")
+	if valueEmpty.MatchString(withoutEmpty) {
+		return len(text)
+	}
+	if codeAssignment.MatchString(separator) && valueCode.MatchString(withoutEmpty) && !longNumber.MatchString(text) {
+		// Arguments may contain another sensitive key
+		return strings.IndexAny(text, "({") + 1
+	}
+	m := valueType.FindStringIndex(text)
+	if m == nil {
+		m = valueVariable.FindStringIndex(text)
+	}
+	if m == nil && quantityKey.MatchString(key) && !passwordKey.MatchString(key) {
+		m = valueNumber.FindStringIndex(text)
+	}
+	// KEY=value without spaces ends with the line, so whatever follows belongs to the value
+	if m == nil || separator == "=" && m[1] < len(text) {
+		return -1
+	}
+	return m[1]
 }
 
 // fenceUntrusted wraps repository data in markers that the data cannot forge:
