@@ -15,6 +15,16 @@ func TestRedactSecrets_RemovesSecret(t *testing.T) {
 		text   string
 		secret string
 	}{
+		{"nested in call", `token = login(password="hunter2")`, "hunter2"},
+		{"nested in short declaration", `token := login(password="hunter2")`, "hunter2"},
+		{"single quoted dollar", `DB_PASSWORD='$uperS3cret'`, "uperS3cret"},
+		{"unquoted dollar", `DB_PASSWORD=$uperS3cret`, "uperS3cret"},
+		{"json dollar", `"password": "$uperS3cret"`, "uperS3cret"},
+		{"make assignment", "DB_PASSWORD := hunter2", "hunter2"},
+		{"incomplete template", "password: {{hunter2", "hunter2"},
+		{"unbalanced parenthesis", "password = hunter(2", "hunter(2"},
+		{"leading asterisk", "password = *hunter2", "hunter2"},
+		{"numeric token", "AUTH_TOKEN=84736251", "84736251"},
 		{"env assignment", "+DB_PASSWORD=hunter2", "hunter2"},
 		{"spaced assignment", "api_key = super-secret-value", "super-secret-value"},
 		{"aws secret env", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "wJalrXUtnFEMI"},
@@ -73,6 +83,11 @@ func TestRedactSecrets_KeepsOrdinaryCode(t *testing.T) {
 		"token = parseToken(input)",
 		"func f(token: string) {}",
 		"  password: string;",
+		`password = "$DB_PASSWORD"`,
+		"password: {{ .Values.password }}",
+		"password={{ password }}",
+		"token := parse(first, second)",
+		"tokens := []string{}",
 		"max_tokens: 1024",
 		"tokenCount = 500",
 		"api_key: ${OPENAI_API_KEY}",

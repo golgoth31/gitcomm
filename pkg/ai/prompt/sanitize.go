@@ -38,11 +38,14 @@ var (
 	yamlSecret   = regexp.MustCompile(`(?im)^([+\- ]?\s*(?:-\s+)?` + secretKey + `)(:\s+)([^\s"'\x60#].*)$`)
 	assignSecret = regexp.MustCompile(`(?i)(` + secretKey + secretKeyEnd + `)(\s*(?::=|=>|[=!]=+|[:=])\s*)(` + secretValue + `)`)
 
-	// codeExpression recognizes values computed by code rather than written literally.
-	codeExpression = regexp.MustCompile(`^(?:[A-Za-z_][\w.]*\(|[&*]|\[\]|map\[|(?:func|new|await)\b)`)
-	variableRef    = regexp.MustCompile(`^(?:\$\{\w+\}|\$\w+|\$?\{\{.*)$`)
-	allDigits      = regexp.MustCompile(`^\d+$`)
-	plainWord      = regexp.MustCompile(`^[a-z]+$`)
+	// codeExpression recognizes values computed by code rather than written literally:
+	// a call (possibly cut at a space between arguments), a slice or map, or a keyword.
+	codeExpression = regexp.MustCompile(`^(?:[A-Za-z_][\w.]*\((?:.*[,)][,;(){}]*)?|\[\]\w.*|map\[\w+\].*|new|await)$`)
+	// variableRef only accepts $NAME in upper case: a password may start with a dollar sign.
+	variableRef = regexp.MustCompile(`^(?:\$\{\w+\}|\$[A-Z_][A-Z0-9_]*|\$?\{\{(?:[^{}]*\}\})?)$`)
+	allDigits   = regexp.MustCompile(`^\d+$`)
+	quantityKey = regexp.MustCompile(`(?i)tokens|count|limit|max|min|size|len|num|ttl|expir|timeout`)
+	plainWord   = regexp.MustCompile(`^[a-z]+$`)
 )
 
 var typeOrEmptyValues = map[string]bool{
@@ -82,7 +85,8 @@ func replaceSubmatches(re *regexp.Regexp, text string, replace func([]string) st
 func redactAssignment(m []string) string {
 	key, separator, value := m[1], m[2], m[3]
 	if !isLiteralSecret(key, separator, value) {
-		return m[0]
+		// The value may itself contain an assignment, such as login(password="x")
+		return key + separator + RedactSecrets(value)
 	}
 	quote := ""
 	if strings.HasPrefix(value, `\"`) {
@@ -95,8 +99,12 @@ func redactAssignment(m []string) string {
 
 func isLiteralSecret(key, separator, value string) bool {
 	unquoted := strings.TrimLeft(value, "\\\"'`")
-	if unquoted == "" || variableRef.MatchString(unquoted) {
+	if unquoted == "" {
 		return false
+	}
+	if variableRef.MatchString(unquoted) {
+		// Single quotes prevent $NAME from being expanded
+		return strings.HasPrefix(value, "'$") && !strings.HasPrefix(unquoted, "${")
 	}
 	if unquoted != value {
 		return true
@@ -106,18 +114,13 @@ func isLiteralSecret(key, separator, value string) bool {
 	if typeOrEmptyValues[strings.ToLower(bare)] {
 		return false
 	}
+	// KEY=value without spaces is how env files are written, so it is taken literally
 	operator := strings.TrimSpace(separator)
-	if operator == ":=" {
+	isCodeAssignment := operator == ":=" || operator == "=" && separator != operator
+	if isCodeAssignment && codeExpression.MatchString(value) {
 		return false
 	}
-	if operator == "=" && separator != operator && codeExpression.MatchString(value) {
-		return false
-	}
-	// Token counts and limits are not credentials; numeric passwords are.
-	if allDigits.MatchString(bare) && !strings.Contains(strings.ToLower(key), "pass") {
-		return false
-	}
-	return true
+	return !allDigits.MatchString(bare) || !quantityKey.MatchString(key)
 }
 
 // fenceUntrusted wraps repository data in markers that the data cannot forge:
