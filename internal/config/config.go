@@ -45,32 +45,7 @@ func LoadConfig(configPath string) (*Config, error) {
 		configPath = filepath.Join(homeDir, ".gitcomm", "config.yaml")
 	}
 
-	if info, err := os.Stat(configPath); err == nil && info.Mode().IsDir() {
-		return nil, fmt.Errorf("config path is a directory, not a file: %s", configPath)
-	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		configDir := filepath.Dir(configPath)
-		if err := os.MkdirAll(configDir, 0700); err != nil {
-			return nil, fmt.Errorf("failed to create config directory %s: %w", configDir, err)
-		}
-
-		file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-		if err != nil {
-			if os.IsExist(err) {
-				// File was created by another process, treat as success
-			} else {
-				return nil, fmt.Errorf("failed to create config file: %w", err)
-			}
-		} else {
-			if cerr := file.Close(); cerr != nil {
-				return nil, fmt.Errorf("failed to close config file: %w", cerr)
-			}
-			utils.Logger.Debug().Str("path", configPath).Msg("Created config file")
-		}
-	}
-
-	if err := ensurePrivateConfigPermissions(configPath); err != nil {
+	if err := ensureConfigFile(configPath); err != nil {
 		return nil, err
 	}
 
@@ -147,15 +122,41 @@ func parseMaxTokens(value string) (int, error) {
 	return maxTokens, nil
 }
 
-// ensurePrivateConfigPermissions returns an error if group or others can access the
-// config file. It never changes the permissions itself.
-func ensurePrivateConfigPermissions(configPath string) error {
+func ensureConfigFile(configPath string) error {
 	info, err := os.Stat(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+	if err == nil {
+		return validateConfigFile(configPath, info)
+	}
+	if !os.IsNotExist(err) {
 		return fmt.Errorf("failed to stat config file: %w", err)
+	}
+
+	dir := filepath.Dir(configPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("failed to create config directory %s: %w", dir, err)
+	}
+	file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		// Another process won the race. Check its file before loading it.
+		info, err = os.Stat(configPath)
+		if err != nil {
+			return fmt.Errorf("failed to stat config file: %w", err)
+		}
+		return validateConfigFile(configPath, info)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to create config file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close config file: %w", err)
+	}
+	utils.Logger.Debug().Str("path", configPath).Msg("Created config file")
+	return nil
+}
+
+func validateConfigFile(configPath string, info os.FileInfo) error {
+	if info.IsDir() {
+		return fmt.Errorf("config path is a directory, not a file: %s", configPath)
 	}
 	perm := info.Mode().Perm()
 	if perm&0077 != 0 {

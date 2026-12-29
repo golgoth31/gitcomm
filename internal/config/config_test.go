@@ -593,3 +593,29 @@ func TestLoadConfig_LoadsMaxTokens(t *testing.T) {
 		t.Fatalf("MaxTokens = %d, want 123", provider.MaxTokens)
 	}
 }
+
+func TestLoadConfig_WhitespaceOnly(t *testing.T) {
+	for _, content := range []string{"\t\n", "\u00a0\n"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err != nil {
+			t.Errorf("LoadConfig(%q): %v", content, err)
+		}
+	}
+}
+
+func TestLoadConfig_CreatesPrivateFileInMissingDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "config.yaml")
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected empty private config, got %d bytes with mode %o", info.Size(), info.Mode().Perm())
+	}
+}
