@@ -163,6 +163,7 @@ func (s *CommitService) CreateCommit(ctx context.Context) (err error) {
 			// User declined empty commit - restore state (defer will handle it)
 			return utils.ErrNoChanges
 		}
+		ctx = context.WithValue(ctx, repository.AllowEmptyKey, true)
 	}
 
 	// Determine if AI should be used

@@ -43,6 +43,8 @@ const (
 	// IncludeNewFilesKey is the context key for controlling whether new files are included in repository state
 	// This key is used to pass the addAll flag from service layer to repository layer via context
 	IncludeNewFilesKey contextKey = "includeNewFiles"
+	// AllowEmptyKey records explicit confirmation for this commit workflow only.
+	AllowEmptyKey contextKey = "allowEmpty"
 )
 
 // gitRepositoryImpl implements GitRepository using external git CLI commands
@@ -231,6 +233,9 @@ func (r *gitRepositoryImpl) runGit(ctx context.Context, command gitCommand) (str
 	}
 	if exitErr == nil && detail == "" {
 		detail = err.Error() // git did not start
+	} else if detail == "" && subcommand == "commit" {
+		// Git reports an empty index on stdout. Other commands may print file contents.
+		detail = strings.TrimSpace(stdout.String())
 	}
 	return "", categorizeError(subcommand, command.args, exitCode, detail)
 }
@@ -607,24 +612,26 @@ func (r *gitRepositoryImpl) CreateCommit(ctx context.Context, message *model.Com
 		"GIT_COMMITTER_EMAIL="+r.config.UserEmail,
 	)
 
-	if r.signsWithSSH() {
-		signArgs := []string{
+	signed := r.signsWithSSH()
+	args := []string{"commit"}
+	if signed {
+		args = []string{
 			"-c", "gpg.format=ssh",
 			"-c", "user.signingkey=" + r.config.SigningKey,
 			"-c", "commit.gpgsign=true",
-			"commit", "-S", "-F", "-",
+			"commit", "-S",
 		}
-		if _, err := r.runGit(ctx, gitCommand{args: signArgs, env: commitEnv, stdin: commitMsg, direct: true}); err != nil {
+	} else if r.noSign {
+		args = append(args, "--no-gpg-sign")
+	}
+	if ctx != nil && ctx.Value(AllowEmptyKey) == true {
+		args = append(args, "--allow-empty")
+	}
+	args = append(args, "-F", "-")
+	if _, err := r.runGit(ctx, gitCommand{args: args, env: commitEnv, stdin: commitMsg, direct: signed}); err != nil {
+		if signed {
 			return fmt.Errorf("failed to create signed commit: %w", err)
 		}
-		return nil
-	}
-
-	unsignedArgs := []string{"commit", "-F", "-"}
-	if r.noSign {
-		unsignedArgs = []string{"commit", "--no-gpg-sign", "-F", "-"}
-	}
-	if _, err := r.runGit(ctx, gitCommand{args: unsignedArgs, env: commitEnv, stdin: commitMsg}); err != nil {
 		return fmt.Errorf("failed to create commit: %w", err)
 	}
 
