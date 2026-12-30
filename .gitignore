@@ -37,3 +37,4 @@ config.yaml
 # Test artifacts
 test-repos/
 *.log
+docs/superpowers/plans/

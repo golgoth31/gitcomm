@@ -1,0 +1,91 @@
+name: Bug report
+description: Report a problem with gitcomm
+title: "[Bug]: "
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to help improve gitcomm.
+        Please remove API keys, tokens, credentials, and other sensitive information before submitting.
+
+  - type: input
+    id: version
+    attributes:
+      label: gitcomm version or commit
+      description: Include the release tag or commit hash used.
+      placeholder: "e.g. v1.2.3 or abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: installation
+    attributes:
+      label: Installation method
+      placeholder: "e.g. go install, release binary, built from source"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "e.g. macOS 15, Ubuntu 24.04, Windows 11"
+    validations:
+      required: true
+
+  - type: input
+    id: git_version
+    attributes:
+      label: Git version
+      description: Output of `git --version`.
+      placeholder: "git version 2.47.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: Commit workflow
+      options:
+        - AI-assisted generation
+        - Manual input
+        - Both
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: provider
+    attributes:
+      label: AI provider (if applicable)
+      placeholder: "e.g. OpenAI, Anthropic, Mistral, OpenRouter, local"
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `gitcomm` in a repository with the relevant changes.
+        2. Select or enter a commit message.
+        3. Observe the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or logs
+      description: Use debug logging if helpful, and redact secrets before pasting.
+      placeholder: |
+        ```
+        Paste relevant output here
+        ```
