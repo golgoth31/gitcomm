@@ -31,6 +31,7 @@ A CLI tool that automates git commit message creation following the [Conventiona
 
 - [User guide](docs/user.md)
 - [Developer guide](docs/developer.md)
+- [Website](https://golgoth31.github.io/gitcomm/)
 
 ## Installation
 
