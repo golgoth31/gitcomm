@@ -16,7 +16,22 @@ Run `gitcomm` inside a Git repository. Modified files are staged automatically. 
 
 ## Configuration
 
-The configuration file is created at `~/.gitcomm/config.yaml` with `0600` permissions. Set provider API keys through environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, and `OPENROUTER_API_KEY`.
+The configuration file is created at `~/.gitcomm/config.yaml` with `0600` permissions. Add the providers you use and reference API keys with `${ENV_VAR}` placeholders.
+
+```yaml
+ai:
+  default_provider: openai
+  providers:
+    openai:
+      api_key: ${OPENAI_API_KEY}
+      model: gpt-4.1-nano
+```
+
+Set the referenced environment variables. For other providers, use `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, or `OPENROUTER_API_KEY` as appropriate.
+
+```bash
+export OPENAI_API_KEY="your-api-key-here"
+```
 
 Custom endpoints must use HTTPS, except loopback addresses.
 
