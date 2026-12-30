@@ -14,6 +14,8 @@ Optimize `AGENTS.md`, add user and developer documentation, and create a GitHub 
 - Add `docs/developer.md` for architecture, build/test/lint commands, contribution workflow, Conventional Commits, and releases.
 - Add a static website under `site/` with a responsive landing page.
 - Add a GitHub Actions workflow to deploy `site/` to GitHub Pages.
+- Add `llms.txt` and `llms-full.txt` for AI discoverability.
+- Expose Markdown versions of the landing page and guides using the same documentation sources.
 - Update `README.md` with a concise overview and links to the guides and website.
 
 ## Documentation design
@@ -32,6 +34,16 @@ site/ source files → GitHub Actions Pages workflow → https://golgoth31.githu
 
 The website will have no backend, CMS, search, analytics, or custom domain. The site will link to `docs/user.md` and `docs/developer.md` in the repository.
 
+## AI consumability
+
+Follow Cloudflare's AI-consumability approach:
+
+- Add `llms.txt` and `llms-full.txt` to the deployed site.
+- Expose Markdown versions of the landing page and guides using the same documentation sources, avoiding duplicate content.
+- Keep essential instructions in the main HTML flow, not inside tabs or collapsible sections.
+- Use semantic HTML, clear headings, and fenced code blocks.
+- GitHub Pages cannot provide Cloudflare's network-layer `Accept: text/markdown` conversion, so Markdown will be exposed directly rather than converted per request.
+
 ## Rollout
 
 1. Write and commit this design spec without staging existing changes.
@@ -43,8 +55,8 @@ Existing unstaged changes will remain untouched and excluded from the spec commi
 
 ## Verification
 
-- Validate Markdown links and workflow YAML.
-- Preview the site locally in a browser and check responsive layout and links.
+- Validate Markdown links, `llms.txt`, `llms-full.txt`, and workflow YAML.
+- Preview the site locally in a browser and check responsive layout, links, and Markdown outputs.
 - Run `git diff --check`.
 - No Go application code will change, so application tests are not required unless code changes are introduced.
 
