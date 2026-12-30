@@ -137,34 +137,24 @@ func TestPathValidation(t *testing.T) {
 	}
 }
 
-// T011: Test race condition handling
-func TestRaceConditionHandling(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
-
-	// Create file first
-	file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err != nil {
-		t.Fatalf("Failed to create file: %v", err)
+func TestLoadConfig_ConcurrentCreation(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const loaders = 8
+	start := make(chan struct{})
+	results := make(chan error, loaders)
+	for range loaders {
+		go func() {
+			<-start
+			_, err := LoadConfig(path)
+			results <- err
+		}()
 	}
-	file.Close()
-
-	// Try to create again with O_EXCL flag (should fail with os.ErrExist)
-	_, err = os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err == nil {
-		t.Fatalf("Expected error when creating existing file with O_EXCL")
-	}
-	if !os.IsExist(err) {
-		t.Fatalf("Expected os.ErrExist error, got: %v", err)
-	}
-
-	// File should still exist and be valid
-	info, err := os.Stat(configPath)
-	if err != nil {
-		t.Fatalf("File should still exist after race condition: %v", err)
-	}
-	if info.IsDir() {
-		t.Fatalf("File should not be a directory")
+	close(start)
+	for range loaders {
+		if err := <-results; err != nil {
+			t.Errorf("LoadConfig: %v", err)
+		}
 	}
 }
 
@@ -591,5 +581,70 @@ func TestLoadConfig_LoadsMaxTokens(t *testing.T) {
 	}
 	if provider.MaxTokens != 123 {
 		t.Fatalf("MaxTokens = %d, want 123", provider.MaxTokens)
+	}
+}
+
+func TestLoadConfig_WhitespaceOnly(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, content string }{
+		{"tab", "\t\n"},
+		{"nonbreaking space", "\u00a0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadConfig(path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_CreatesPrivateFileInMissingDirectory(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "nested")
+	path := filepath.Join(dir, "config.yaml")
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected empty private config, got %d bytes with mode %o", info.Size(), info.Mode().Perm())
+	}
+	parent, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parent.Mode().Perm(); got != 0700 {
+		t.Errorf("parent directory mode = %o, want 0700", got)
+	}
+}
+
+func TestLoadConfig_DanglingSymlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	target := filepath.Join(dir, "missing.yaml")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg == nil || len(cfg.AI.Providers) != 0 {
+		t.Fatalf("expected config with no providers, got %+v", cfg)
+	}
+	if got, err := os.Readlink(path); err != nil || got != target {
+		t.Errorf("Readlink = %q, %v; want %q, nil", got, err, target)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Errorf("target should remain absent, got %v", err)
 	}
 }
