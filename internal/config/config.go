@@ -45,7 +45,13 @@ func LoadConfig(configPath string) (*Config, error) {
 		configPath = filepath.Join(homeDir, ".gitcomm", "config.yaml")
 	}
 
-	if err := ensureConfigFile(configPath); err != nil {
+	var content []byte
+	if err := ensureConfigFile(configPath); err == nil {
+		content, err = os.ReadFile(configPath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("failed to read config file: %w", err)
+		}
+	} else if err != os.ErrNotExist {
 		return nil, err
 	}
 
@@ -53,12 +59,7 @@ func LoadConfig(configPath string) (*Config, error) {
 	v.SetEnvPrefix("GITCOMM")
 	v.AutomaticEnv()
 
-	content, err := os.ReadFile(configPath)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("failed to read config file: %w", err)
-		}
-	} else if len(strings.TrimSpace(string(content))) > 0 {
+	if len(strings.TrimSpace(string(content))) > 0 {
 		values, err := parseConfig(content)
 		if err != nil {
 			return nil, err
@@ -137,8 +138,12 @@ func ensureConfigFile(configPath string) error {
 	}
 	file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if os.IsExist(err) {
-		// Another process won the race. Check its file before loading it.
+		// Check the existing path before loading it.
 		info, err = os.Stat(configPath)
+		if os.IsNotExist(err) {
+			// A dangling link or a path removed since OpenFile has no file to read.
+			return os.ErrNotExist
+		}
 		if err != nil {
 			return fmt.Errorf("failed to stat config file: %w", err)
 		}
@@ -154,6 +159,8 @@ func ensureConfigFile(configPath string) error {
 	return nil
 }
 
+// validateConfigFile rejects directories and files accessible to group or others.
+// It never changes permissions.
 func validateConfigFile(configPath string, info os.FileInfo) error {
 	if info.IsDir() {
 		return fmt.Errorf("config path is a directory, not a file: %s", configPath)
