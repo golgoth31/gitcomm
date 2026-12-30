@@ -22,6 +22,8 @@ import (
 type fakeRepo struct {
 	repository.GitRepository
 	captures   int // staging states and fingerprints handed out
+	empty      bool
+	allowEmpty bool
 	commits    []string
 	commitErrs []error
 	restored   int
@@ -45,10 +47,14 @@ func (r *fakeRepo) StageModifiedFiles(context.Context) (*model.AutoStagingResult
 }
 
 func (r *fakeRepo) GetRepositoryState(context.Context) (*model.RepositoryState, error) {
+	if r.empty {
+		return &model.RepositoryState{}, nil
+	}
 	return &model.RepositoryState{StagedFiles: []model.FileChange{{Path: "a.go", Status: "modified", Diff: "+x"}}}, nil
 }
 
-func (r *fakeRepo) CreateCommit(_ context.Context, message *model.CommitMessage) error {
+func (r *fakeRepo) CreateCommit(ctx context.Context, message *model.CommitMessage) error {
+	r.allowEmpty, _ = ctx.Value(repository.AllowEmptyKey).(bool)
 	r.commits = append(r.commits, message.Subject)
 	if len(r.commitErrs) > 0 {
 		err := r.commitErrs[0]
@@ -275,5 +281,38 @@ func TestCreateCommit_RestoresFromStateAfterFailedCommit(t *testing.T) {
 	// Captures: 1 before staging, 2 after staging, 3 after the commit hook may have staged files.
 	if repo.before.Fingerprint != "1" || repo.staged != "3" {
 		t.Errorf("restored from capture %s to %s, want 3 to 1", repo.staged, repo.before.Fingerprint)
+	}
+}
+
+func TestCreateCommit_EmptyConfirmation(t *testing.T) {
+	t.Parallel()
+	repo := &fakeRepo{empty: true}
+	s := NewCommitService(repo, &model.CommitOptions{SkipAI: true}, &config.Config{})
+	s.prompter = &fakePrompter{t: t, answers: manual(map[string][]any{"empty": {false, true}})}
+	if err := s.CreateCommit(t.Context()); !errors.Is(err, utils.ErrNoChanges) || len(repo.commits) != 0 || repo.restored != 1 {
+		t.Fatalf("declined empty commit: err=%v commits=%v restores=%d", err, repo.commits, repo.restored)
+	}
+	if err := s.CreateCommit(t.Context()); err != nil || !repo.allowEmpty || len(repo.commits) != 1 {
+		t.Fatalf("confirmed empty commit: err=%v allowEmpty=%v commits=%v", err, repo.allowEmpty, repo.commits)
+	}
+	repo.empty = false
+	s.prompter = &fakePrompter{t: t, answers: manual(map[string][]any{})}
+	if err := s.CreateCommit(t.Context()); err != nil || repo.allowEmpty {
+		t.Fatalf("ordinary commit: err=%v allowEmpty=%v", err, repo.allowEmpty)
+	}
+}
+
+func TestCreateCommit_AcceptAIMessageForEmptyCommit(t *testing.T) {
+	t.Parallel()
+	repo := &fakeRepo{empty: true}
+	s := NewCommitService(repo, &model.CommitOptions{}, aiServer(t, respondWithMessage))
+	s.prompter = &fakePrompter{t: t, answers: map[string][]any{
+		"empty": {true}, "use-ai": {true}, "accept": {ui.AcceptAndCommit},
+	}}
+	if err := s.CreateCommit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !repo.allowEmpty || len(repo.commits) != 1 || repo.commits[0] != "from ai" {
+		t.Fatalf("allowEmpty=%v commits=%v", repo.allowEmpty, repo.commits)
 	}
 }
