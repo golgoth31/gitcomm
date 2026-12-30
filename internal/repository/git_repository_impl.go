@@ -227,17 +227,22 @@ func (r *gitRepositoryImpl) runGit(ctx context.Context, command gitCommand) (str
 		exitCode = exitErr.ExitCode()
 	}
 	detail := strings.TrimSpace(stderr.String())
-	logEvent.Int("exit_code", exitCode).Str("stderr", detail).Msg("git command failed")
+	if exitErr == nil && detail == "" {
+		detail = err.Error()
+	}
+	failure := categorizeError(subcommand, command.args, exitCode, detail)
+	if generic, ok := failure.(*ErrGitCommandFailed); ok && subcommand == "commit" && exitErr != nil {
+		// Only commit stdout is diagnostic. It can list file names, so do not categorize it.
+		if output := strings.TrimSpace(stdout.String()); output != "" {
+			detail = strings.TrimSpace(detail + "\n" + output)
+			generic.Stderr = detail
+		}
+	}
+	logEvent.Int("exit_code", exitCode).Str("detail", detail).Msg("git command failed")
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("git %s interrupted: %w", subcommand, ctx.Err())
 	}
-	if exitErr == nil && detail == "" {
-		detail = err.Error() // git did not start
-	} else if detail == "" && subcommand == "commit" {
-		// Git reports an empty index on stdout. Other commands may print file contents.
-		detail = strings.TrimSpace(stdout.String())
-	}
-	return "", categorizeError(subcommand, command.args, exitCode, detail)
+	return "", failure
 }
 
 // gitSubcommand returns the first argument that is not a global option.

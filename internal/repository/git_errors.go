@@ -30,7 +30,7 @@ type ErrGitCommandFailed struct {
 	Command  string   // Git subcommand (e.g., "status", "commit", "add")
 	Args     []string // Command arguments
 	ExitCode int      // Process exit code
-	Stderr   string   // Captured stderr output
+	Stderr   string   // Git diagnostic; a failed commit may also report on stdout
 }
 
 // Error implements the error interface

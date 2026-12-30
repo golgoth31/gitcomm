@@ -301,3 +301,18 @@ func TestCreateCommit_EmptyConfirmation(t *testing.T) {
 		t.Fatalf("ordinary commit: err=%v allowEmpty=%v", err, repo.allowEmpty)
 	}
 }
+
+func TestCreateCommit_AcceptAIMessageForEmptyCommit(t *testing.T) {
+	t.Parallel()
+	repo := &fakeRepo{empty: true}
+	s := NewCommitService(repo, &model.CommitOptions{}, aiServer(t, respondWithMessage))
+	s.prompter = &fakePrompter{t: t, answers: map[string][]any{
+		"empty": {true}, "use-ai": {true}, "accept": {ui.AcceptAndCommit},
+	}}
+	if err := s.CreateCommit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !repo.allowEmpty || len(repo.commits) != 1 || repo.commits[0] != "from ai" {
+		t.Fatalf("allowEmpty=%v commits=%v", repo.allowEmpty, repo.commits)
+	}
+}
