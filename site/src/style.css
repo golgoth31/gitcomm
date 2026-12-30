@@ -1,0 +1,43 @@
+:root {
+  color-scheme: light dark;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: #0b1020;
+  color: #e5e7eb;
+  line-height: 1.6;
+}
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 3rem 1.5rem;
+}
+
+h1 {
+  font-size: 3rem;
+  margin-bottom: 0.5rem;
+}
+
+a {
+  color: #7dd3fc;
+}
+
+pre {
+  background: #111827;
+  padding: 1rem;
+  overflow: auto;
+  border-radius: 0.5rem;
+}
+
+code {
+  font-family: "SFMono-Regular", Consolas, monospace;
+}
+
+@media (min-width: 800px) {
+  main {
+    padding: 5rem 2rem;
+  }
+}

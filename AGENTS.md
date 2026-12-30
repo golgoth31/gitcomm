@@ -1,10 +1,15 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Project Overview
 
 **gitcomm** is a Go CLI tool that automates git commit message creation following the Conventional Commits specification. It supports interactive manual input and AI-assisted generation via OpenAI, Anthropic, Mistral, OpenRouter, and local model providers.
+
+## Documentation
+
+- [User guide](docs/user.md)
+- [Developer guide](docs/developer.md)
 
 ## Build & Development Commands
 

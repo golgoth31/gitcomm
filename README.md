@@ -27,6 +27,12 @@ A CLI tool that automates git commit message creation following the [Conventiona
 - ✅ **Type Selection Confirmation**: Displays confirmation line after commit type selection showing the chosen type
 - ✅ **Multiline Input**: Support for multiline body and footer input with double-Enter completion
 
+## Documentation
+
+- [User guide](docs/user.md)
+- [Developer guide](docs/developer.md)
+- [Website](https://golgoth31.github.io/gitcomm/)
+
 ## Installation
 
 ```bash
