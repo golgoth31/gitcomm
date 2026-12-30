@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.2](https://github.com/golgoth31/gitcomm/compare/v3.0.1...v3.0.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **deps:** update module charm.land/lipgloss/v2 to v2.1.2 ([#60](https://github.com/golgoth31/gitcomm/issues/60)) ([c1e2111](https://github.com/golgoth31/gitcomm/commit/c1e2111b3764bdfa0dd2d151ff7f87f8f3b8453c))
+* honor empty commit confirmation ([#58](https://github.com/golgoth31/gitcomm/issues/58)) ([5c6b88a](https://github.com/golgoth31/gitcomm/commit/5c6b88ae40e591676d7addaf1ec0d004f19bb6ae))
+
 ## [3.0.1](https://github.com/golgoth31/gitcomm/compare/v3.0.0...v3.0.1) (2026-12-28)
 
 
