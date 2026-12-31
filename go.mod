@@ -6,7 +6,7 @@ require (
 	charm.land/huh/v2 v2.0.3
 	charm.land/lipgloss/v2 v2.1.2
 	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
-	github.com/openai/openai-go/v4 v4.16.1
+	github.com/openai/openai-go/v4 v4.17.0
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
