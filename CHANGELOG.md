@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.4](https://github.com/golgoth31/gitcomm/compare/v3.0.3...v3.0.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/rs/zerolog to v1.36.0 ([#71](https://github.com/golgoth31/gitcomm/issues/71)) ([8f3a18a](https://github.com/golgoth31/gitcomm/commit/8f3a18aade03b2a1b9a7ffc66d922c0306f9749b))
+
 ## [3.0.3](https://github.com/golgoth31/gitcomm/compare/v3.0.2...v3.0.3) (2026-12-31)
 
 
